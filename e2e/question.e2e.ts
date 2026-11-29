@@ -173,9 +173,10 @@ if (verb === "events") {
   fs.appendFileSync("daemon-calls.jsonl", JSON.stringify({method, p, at:Date.now()}) + "\\n");
   let reply = {};
   if (method === "system.tree") reply = tree;
-  else if (method === "workspace.list") reply = {workspaces:[]};
-  else if (method === "workspace.group.list") reply = {groups: []};
+  else if (method === "workspace.list") reply = {workspaces:[{id:w.id, description:fs.existsSync("description") ? fs.readFileSync("description","utf8") : ""}]};
+  else if (method === "workspace.group.list") reply = {groups:[{id:"project",idempotency_key:"project:/tmp/test",member_workspace_ids:[w.id]}]};
   else if (method === "notification.list") reply = {notifications: []};
+  else if (method === "workspace.action" && p.action === "set_description" && p.workspace_id === w.id) fs.writeFileSync("description", p.description);
   else if (method === "pane.list") {
     const size = fs.existsSync("height") ? Number(fs.readFileSync("height")) : 120;
     reply = {workspace_id:w.id, panes:w.panes.map((pane, i) => ({id:pane.id, selected_surface_id:pane.surfaces[0].id,
@@ -215,13 +216,16 @@ if (verb === "events") {
       answer("daemon");
       await waitFor(() => daemonCalls().filter(c => c.method === "pane.resize").length >= 2);
       assert.deepEqual(moves().map(c => [c.p.pane_id, c.p.direction, c.p.amount]), [[termPane,"up",480],[pagePane,"down",480]]);
-      assert.equal(daemonCalls().filter(c => !["system.tree","workspace.list","pane.list","workspace.group.list","notification.list","pane.resize","read-screen"].includes(c.method)).length, 0);
+      assert.equal(daemonCalls().filter(c => !["system.tree","workspace.list","workspace.action","pane.list","workspace.group.list","notification.list","pane.resize","read-screen"].includes(c.method)).length, 0);
       const log = readFileSync(logFile, "utf8");
       assert.ok(log.includes("grow " + surface + " up 480"));
       assert.ok(log.includes("shrink " + surface + " down 480"));
       const menu = "Choose effort\n↑↓ navigate · Enter/↓ select · Esc to cancel";
       await check("M01 a stable menu grows once and appears in the private menu file", async () => {
+        const at = Date.now();
         screen(menu);
+        await waitFor(() => readFileSync(join(dir, "description"), "utf8").startsWith("orca: waiting "));
+        assert.ok(Date.now() - at < 1000);
         await waitFor(() => moves().length === 3);
         assert.ok(moves()[2].at - reads().find(c => c.screen === menu).at >= 400);
         assert.equal(readFileSync(join(dir, "height"), "utf8"), "600");
@@ -230,7 +234,7 @@ if (verb === "events") {
       });
       await check("M06 the follow state shows the menu footer over busy and done", async () => {
         const footer = { className: "", textContent: "" };
-        const draw = new Function("document", "s", PAGE.slice(PAGE.indexOf("function words(s)"), PAGE.indexOf("// The other chats")) + "state(s)");
+        const draw = new Function("document", "s", PAGE.slice(PAGE.indexOf("const chatState ="), PAGE.indexOf("// The other chats")) + "state(s)");
         for (const activity of ["busy", "idle"]) {
           status(activity);
           const state = await followSurface(surface);
@@ -271,10 +275,10 @@ if (verb === "events") {
       });
       await check("M08 an unchanged screen slows down and a changed screen resumes fast reads", async () => {
         await Bun.sleep(12000);
-        await waitFor(() => reads().at(-1).at - reads().at(-2).at >= 1450);
+        await waitFor(() => reads().at(-1).at - reads().at(-2).at >= 700);
         screen("changed");
         await waitFor(() => reads().filter(c => c.screen === "changed").length >= 2);
-        assert.ok(reads().at(-1).at - reads().at(-2).at < 1400);
+        assert.ok(reads().at(-1).at - reads().at(-2).at < 700);
       });
       await check("M07 disabling picker resizing skips reads and growth", async () => {
         screen(menu); await waitFor(() => moves().length === 7);

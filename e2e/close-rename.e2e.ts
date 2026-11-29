@@ -68,7 +68,21 @@ async function fake(dir: string) {
       return console.log("{}");
     }
     case "system.tree": return console.log(JSON.stringify({ windows: params.all_windows ? windows : [] }));
-    case "workspace.list": return console.log(JSON.stringify({ workspaces: windows.find((w: any) => w.id === params.window_id).workspaces }));
+    case "workspace.list": {
+      const workspaces = windows.find((w: any) => w.id === params.window_id).workspaces;
+      const snapshot = JSON.stringify({ workspaces });
+      const update = join(dir, "sidebar-age");
+      if (existsSync(update)) {
+        const { id, stamp } = read(update);
+        const chat = workspaces.find((w: any) => w.id === id);
+        if (chat) {
+          renameSync(update, update + ".used");
+          chat.description = chat.description.replace(/last active .+$/, stamp);
+          write(treeFile, windows);
+        }
+      }
+      return console.log(snapshot);
+    }
     case "workspace.group.list": return console.log(JSON.stringify({ groups: [{ id: "g", idempotency_key: "project:/tmp/fake", member_workspace_ids: spaces.filter((w: any) => w.title !== "ungrouped" && !w.ungrouped).map((w: any) => w.id) }] }));
     case "notification.list": return console.log('{"notifications":[]}');
     case "workspace.close":
@@ -296,7 +310,7 @@ async function test() {
     ].map(([id, thread_name]) => JSON.stringify({ id, thread_name })).join("\n"));
     const grouped = [claude, codex, fresh, custom, empty, missing, invalid, dots, capped].map(c => c.workspace);
     const stamp = "notes | last active 2026-11-28T08:07Z", marked = "orca: background | " + stamp;
-    Object.assign(custom.workspace, { description: stamp });
+    Object.assign(custom.workspace, { description: marked });
     Object.assign(empty.workspace, { description: marked });
     write(treeFile, [{ id: uuid(), workspaces: [...grouped, { ...outside.workspace, description: marked, ungrouped: true }] }]);
     const sessions = join(claudeDir, "sessions");
@@ -313,8 +327,8 @@ async function test() {
     if (!await wait(() => readFileSync(log, "utf8").includes("named chat workspace " + capped.workspace.id))) throw Error("session title sweep did not finish");
     const descriptions = (id: string) => calls().filter(c => c.method === "workspace.action" && c.params.workspace_id === id).map(c => c.params.description);
     const firstMarker = descriptions(custom.workspace.id)[0];
-    check("H15 first sweep adds the marker before notes and age with one write", descriptions(custom.workspace.id).length === 1 && /^orca: background \d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(firstMarker?.split(" | ")[0]) && firstMarker.endsWith(" | " + stamp));
-    check("H15 first sweep removes a stale marker and keeps the stamp", JSON.stringify(descriptions(empty.workspace.id)) === JSON.stringify([stamp]));
+    check("H15 first sweep adds the marker before notes and age with one write", descriptions(custom.workspace.id).length === 1 && /^orca: working \d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(firstMarker?.split(" | ")[0]) && firstMarker.endsWith(" | " + stamp));
+    check("H15 an unknown tracked chat preserves its migrated marker and stamp", descriptions(empty.workspace.id).length === 1 && descriptions(empty.workspace.id)[0] === firstMarker);
     const sessionName = (c: typeof claude, title: string, agent: string) => renamed(c.workspace.id)[0]?.params.title === title &&
       readFileSync(log, "utf8").split("\n").filter(l => l.endsWith(`named chat workspace ${c.workspace.id} from its ${agent} session title`)).length === 1;
     check("H08 Claude uses the last aiTitle in a large transcript", sessionName(claude, "Fix the queue", "claude"));
@@ -337,23 +351,36 @@ async function test() {
     Object.assign(pair1.terminal, { title: "trigger rename" });
     pair1.workspace.panes.push(...pair2.workspace.panes);
     faulty[0].workspaces.push(pair1.workspace);
-    faulty[0].workspaces.find((w: any) => w.id === custom.workspace.id).description = "orca: background 2020-01-01T00:00Z | " + stamp;
+    faulty[0].workspaces.find((w: any) => w.id === custom.workspace.id).description = "orca: working 2020-01-01T00:00Z | " + stamp;
     write(treeFile, faulty);
     check("H17 busy keeps and refreshes the marker even when tab naming fails", await wait(() =>
       descriptions(custom.workspace.id).length >= 2 && calls().some(c => c.method === "surface.action" && c.params.workspace_id === pair1.workspace.id), 9000)
-      && descriptions(custom.workspace.id)[1].startsWith("orca: background ") && descriptions(custom.workspace.id)[1].endsWith(" | " + stamp));
+      && descriptions(custom.workspace.id)[1].startsWith("orca: working ") && descriptions(custom.workspace.id)[1].endsWith(" | " + stamp));
     const beforeScan = calls().filter(c => c.method === "surface.action").length;
     writeFileSync(join(projectDir, custom.id + ".jsonl"), (JSON.stringify({ text: "x".repeat(8192) }) + "\n").repeat(640));
     status("idle");
     check("H18 an unfinished idle scan leaves the workspace marker in place", await wait(() =>
       calls().filter(c => c.method === "surface.action").length > beforeScan, 8000) &&
-      descriptions(custom.workspace.id).at(-1).startsWith("orca: background "));
-    await wait(() => readFileSync(log, "utf8").includes("background off " + custom.workspace.id), 8000);
-    check("H15 ending work restores the exact notes and stamp", descriptions(custom.workspace.id).at(-1) === stamp);
+      descriptions(custom.workspace.id).at(-1).startsWith("orca: working "));
+    await wait(() => readFileSync(log, "utf8").includes("state done " + custom.workspace.id), 8000);
+    check("H15 ending work restores the exact notes and stamp", descriptions(custom.workspace.id).at(-1)?.startsWith("orca: done ") && descriptions(custom.workspace.id).at(-1).endsWith(" | " + stamp));
     check("H15 a non-project workspace loses its marker", descriptions(outside.workspace.id).join() === stamp);
-    const changes = readFileSync(log, "utf8").split("\n").filter(line => line.includes("background ")).map(line => line.slice(line.indexOf("background ")));
-    check("H15 one log line per change", changes.sort().join() === ["background on " + custom.workspace.id, "background on " + custom.workspace.id,
-      "background off " + custom.workspace.id, "background off " + outside.workspace.id, "background off " + empty.workspace.id].sort().join());
+    const ask = { type: "tool_use", id: "choice", name: "AskUserQuestion", input: { questions: [{ question: "Which?", options: [{ label: "One" }] }] } };
+    const transcript = join(projectDir, custom.id + ".jsonl");
+    const row = (type: string, item: object) => appendFileSync(transcript, JSON.stringify({ type, message: { content: [item] } }) + "\n");
+    const count = descriptions(custom.workspace.id).length;
+    const newer = "last active 2026-11-29T08:07Z";
+    write(join(dir, "sidebar-age"), { id: custom.workspace.id, stamp: newer });
+    row("assistant", ask);
+    check("H19 an open question publishes waiting within one second", await wait(() => descriptions(custom.workspace.id).at(-1)?.startsWith("orca: waiting "), 1000));
+    row("user", { type: "tool_result", tool_use_id: "choice" });
+    check("H19 answering publishes done within one second", await wait(() => descriptions(custom.workspace.id).at(-1)?.startsWith("orca: done "), 1000));
+    const updates = descriptions(custom.workspace.id);
+    check("H19 both writers preserve the age and write each transition once", updates.length === count + 2 && updates.slice(0, count).every(text => text.endsWith(" | " + stamp)) &&
+      updates.slice(count).every(text => text.endsWith(" | notes | " + newer)));
+    const changes = readFileSync(log, "utf8").split("\n").filter(line => line.includes("state ")).map(line => line.slice(line.indexOf("state ")));
+    check("H15 one log line per change", changes.sort().join() === ["working", "working", "done", "waiting", "done"].map(state => "state " + state + " " + custom.workspace.id)
+      .concat(["state off " + outside.workspace.id, "state working " + empty.workspace.id]).sort().join());
   } catch (error) { check(String(error), false); }
   finally { worker?.kill(); helper.kill(); await helper.exited; }
   const failed = results.filter(r => !r.ok).length;

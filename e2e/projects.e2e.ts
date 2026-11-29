@@ -111,7 +111,29 @@ const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 1
   s.set(marked("notes mention orca: background | " + stamp), G, T + 5);
   s.tick(T + 13);
   ok("J13", "removing the exact marker turns the project badge green", s.marks("q") === GREEN + " 1", s.marks("q"));
-  ok("J13", "the finished chat shows its green dot", chatDot(GREEN)); }
+  ok("J13", "the finished chat shows its green dot", chatDot(GREEN));
+  const mark = (state: string) => text.replace("background", state);
+  s.set(marked(mark("working")), G, T + 14);
+  ok("J14", "helper work overrides idle on the row and group", chatDot(ORANGE) && s.marks("q") === ORANGE + " 1");
+  s.set(marked(mark("waiting"), "working"), G, T + 15);
+  ok("J14", "helper waiting overrides working on the row and group", chatDot(PINK) && s.marks("q") === PINK + " 1");
+  s.set(marked(mark("done"), "needs_input"), G, T + 16);
+  s.tick(T + 23.999);
+  ok("J14", "done waits the full grace", chatDot(ORANGE) && s.marks("q") === ORANGE + " 1");
+  s.tick(T + 24);
+  ok("J14", "done after waiting finishes the row and group", chatDot(GREEN) && s.marks("q") === GREEN + " 1");
+  s.set(marked(mark("working")), G, T + 25);
+  s.set(marked(mark("done"), "working"), G, T + 26);
+  s.tick(T + 34);
+  ok("J14", "done after working finishes despite a working record", chatDot(GREEN) && s.marks("q") === GREEN + " 1");
+  const idle = mount(marked(mark("done"), "working"), G);
+  idle.tick(T + 10);
+  ok("J14", "done at startup has no green badge", idle.marks("q") === "1");
+  idle.tick(T + 301);
+  ok("J14", "expired done uses the quiet working record", idle.marks("q") === "1");
+  idle.set(marked(mark("done"), "needs_input"), G, T + 302);
+  idle.tick(T + 310);
+  ok("J14", "expired done falls back to needs input", idle.marks("q") === PINK + " 1"); }
 
 { const state = (status: string, description = "") => opened("shell", W().map(w => w.id === "q1"
     ? { ...w, agents: [ag(status)], description } : w));

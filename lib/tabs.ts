@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync, readSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { CHATS_FILE, CLOSE_FILE, OPEN_FILE, CODEX_DIR, MENUS_FILE, DATA_DIR, PICK_FILE, RENAME_FILE, validTitle, STATE_DIR, UUID, ensureStateDir, readStore, Refusal, refuse, run, writePrivate, type Chat, type Project } from "./common";
-import { backgroundTerminals, claudeTerminals, waitingQuestions } from "./follow";
+import { terminalStates, type ChatState, claudeTerminals, waitingQuestions } from "./follow";
 
 // The second form is the one-time link, until the page has followed it.
 const PAGE = new RegExp(`^http://127\\.0\\.0\\.1:${Number(process.env.ORCA_CHAT_PORT || 47739)}/(?:[0-9a-f]{64}/follow|cmux-open)\\?cmux=([0-9a-f-]{36})(?:&until=\\d+&sig=[0-9a-f]{64})?$`, "i");
@@ -60,17 +60,19 @@ export async function readProjects(rpc: Rpc, all: Tab[]): Promise<Project[]> {
   return groups.map((g: any) => ({ id: low(g.id), folder: folderOf(g), chats: g.member_workspace_ids.flatMap((id: string) => chatOf(all.filter((t) => t.workspace === low(id)), unread)) })).filter((p: Project) => p.chats.length);
 }
 
-function markedDescription(text: string, on: boolean | undefined): string {
-  const marker = /^orca: background(?: (\d{4}-\d\d-\d\dT\d\d:\d\dZ))?$/;
+function markedDescription(text: string, state: ChatState | null | undefined): string {
+  const marker = /^orca: (working|waiting|done|background)(?: (\d{4}-\d\d-\d\dT\d\d:\d\dZ))?$/;
   const parts = text ? text.split(" | ") : [];
-  const old = parts.find(part => marker.test(part));
-  if (on ?? (old !== undefined)) {
-    const age = Date.now() - Date.parse(old?.match(marker)?.[1] ?? "");
-    if (age >= 0 && age < 115_000) return text;
+  const rest = parts.filter(part => !marker.test(part));
+  const match = parts.find(part => marker.test(part))?.match(marker);
+  const next = state === undefined ? (match?.[1] === "background" ? "working" : match?.[1]) : state;
+  if (next) {
+    const age = Date.now() - Date.parse(match?.[2] ?? "");
+    if (match?.[1] === next && parts[0] === match[0] && rest.length === parts.length - 1 && age >= 0 && age < 115_000) return text;
     const stamp = new Date().toISOString().slice(0, 16) + "Z";
-    return ["orca: background " + stamp, ...parts.filter(part => !marker.test(part))].join(" | ");
+    return ["orca: " + next + " " + stamp, ...rest].join(" | ");
   }
-  return parts.filter(part => !marker.test(part)).join(" | ");
+  return rest.join(" | ");
 }
 
 const NEW_CHAT = "Claude + chat";
@@ -179,16 +181,17 @@ async function geometry(rpc: Rpc, term: Tab, page: Tab) {
 const MENU_HINT = /\besc (?:to )?(?:cancel|go back|close)\b|\benter(?:\/\u2193)? (?:to )?(?:select|confirm|approve)\b|\u2191\u2193 navigate\b/i;
 
 // A fresh tree and pane list must still agree just before moving the divider.
-export function questionWatcher(rpc: Rpc, log: (line: string) => void, cmux?: (args: string[]) => Promise<string>) {
+export function questionWatcher(rpc: Rpc, log: (line: string) => void, cmux?: (args: string[]) => Promise<string>, changed?: (ids: Set<string>) => void) {
   const states = new Map<string, { open: boolean; since: number; applied: boolean;
     grown?: { amount: number; size: number; total: number; grow: string; term: string; page: string; workspace: string } }>();
   const enabled = process.env.ORCA_CHAT_QUESTION_RESIZE !== "0";
   const picker = process.env.ORCA_CHAT_PICKER_RESIZE !== "0" && cmux;
   const menus = new Set<string>();
   const screens = new Map<string, { text?: string; changed: number; read: number }>();
+  let previous = new Set<string>();
   let written = "", claimKey = "", checked = -Infinity, live = new Set<string>();
   return async (tabs: Tab[]) => {
-    if (!enabled && !picker) return;
+    if (!enabled && !picker && !changed) return;
     if (picker) {
       const visible = new Set(tabs.flatMap(t => t.visible && t.selected && t.chat && pairFor(tabs, t.chat)?.term.selected ? [t.chat] : []));
       const key = [...visible].sort().join(), now = performance.now();
@@ -201,7 +204,7 @@ export function questionWatcher(rpc: Rpc, log: (line: string) => void, cmux?: (a
       for (const id of visible) if (!live.has(id)) menus.delete(id);
       await Promise.all([...live].map(async surface => {
         const state = screens.get(surface) ?? { changed: now, read: -Infinity };
-        if (now - state.read < (now - state.changed >= 10_000 ? 1500 : 400)) return;
+        if (now - state.read < (now - state.changed >= 10_000 ? 700 : 400)) return;
         screens.set(surface, state);
         try {
           const screen = await picker(["read-screen", "--surface", surface, "--lines", "20"]);
@@ -219,13 +222,15 @@ export function questionWatcher(rpc: Rpc, log: (line: string) => void, cmux?: (a
     }
     const surfaces = new Set(tabs.flatMap(t => t.chat && pairFor(tabs, t.chat) ? [t.chat] : []));
     for (const surface of states.keys()) if (!surfaces.has(surface)) states.delete(surface);
-    if (picker) {
-      for (const id of menus) if (!surfaces.has(id)) menus.delete(id);
-      const text = JSON.stringify({ pid: process.pid, terminals: [...menus].sort() });
-      if (text !== written) { writePrivate(MENUS_FILE, text); written = text; }
-    }
-    if (!surfaces.size) return;
-    const open = waitingQuestions(surfaces);
+    for (const id of menus) if (!surfaces.has(id)) menus.delete(id);
+    const prompts = new Set<string>();
+    const open = surfaces.size ? waitingQuestions(surfaces, false, prompts) : new Set<string>();
+    const text = JSON.stringify({ pid: process.pid, terminals: [...menus].sort(), questions: [...prompts].sort() });
+    if (text !== written) { writePrivate(MENUS_FILE, text); written = text; }
+    const waiting = new Set([...menus, ...prompts]);
+    const changes = new Set([...previous, ...waiting].filter(id => previous.has(id) !== waiting.has(id)));
+    previous = waiting;
+    if (changes.size) changed?.(changes);
     const shouldGrow = (surface: string, questions: Set<string>) => questions.has(surface) ? enabled : menus.has(surface);
     for (const surface of surfaces) {
       const waiting = shouldGrow(surface, open);
@@ -445,12 +450,16 @@ if (import.meta.main) run(async () => {
 
   let written = "";
   let questionTabs: Tab[] = [];
-  const questions = questionWatcher(rpc, line => console.error(new Date().toISOString(), line), cmux);
+  const promptChanges = new Set<string>();
+  const questions = questionWatcher(rpc, line => console.error(new Date().toISOString(), line), cmux, ids => {
+    for (const id of ids) promptChanges.add(id);
+    work();
+  });
   async function checkQuestions() {
     try { await questions(questionTabs); } catch (error: any) { log(error?.message ?? "Question check failed"); }
-    setTimeout(checkQuestions, 400);
+    setTimeout(checkQuestions, 250);
   }
-  setTimeout(checkQuestions, 400);
+  setTimeout(checkQuestions, 250);
   let cached: { at: number; all: Tab[]; projects: Project[] } | undefined;
   async function list(all: Tab[], at: number): Promise<Project[]> {
     questionTabs = all;
@@ -461,27 +470,28 @@ if (import.meta.main) run(async () => {
     return projects;
   }
 
-  async function markBackground(projects: Project[], all: Tab[], mutate: Rpc) {
+  async function markStates(projects: Project[], all: Tab[], mutate: Rpc, changed?: Set<string>) {
     const chats = projects.filter(p => p.folder).flatMap(p => p.chats);
     const listed = new Map<string, any[]>();
-    const byWorkspace = new Map(chats.map(c => [c.workspace, c.terminal]));
-    const background = backgroundTerminals(new Set(byWorkspace.values()));
-    const windows = new Set(all.map(t => t.window));
+    const byWorkspace = new Map(chats.filter(c => !changed || changed.has(c.terminal)).map(c => [c.workspace, c.terminal]));
+    const states = terminalStates(new Set(byWorkspace.values()));
+    const windows = new Set(all.filter(t => !changed || byWorkspace.has(t.workspace)).map(t => t.window));
     for (const window_id of windows) {
       const list = async () => (await rpc("workspace.list", { window_id })).workspaces;
       const workspaces = await list();
       listed.set(window_id, workspaces);
       for (const w of workspaces) {
         const id = low(w.id), terminal = byWorkspace.get(id);
-        const on = terminal ? background.get(terminal) : false;
-        if (markedDescription(w.description ?? "", on) === (w.description ?? "")) continue;
+        if (changed && !terminal) continue;
+        const state = terminal ? states.get(terminal) : null;
+        if (markedDescription(w.description ?? "", state) === (w.description ?? "")) continue;
         // The sidebar can save a newer age while this sweep is running.
         const current = (await list()).find((row: any) => low(row.id) === id);
         if (!current) continue;
-        const text = current.description ?? "", description = markedDescription(text, on);
+        const text = current.description ?? "", description = markedDescription(text, state);
         if (description === text) continue;
         await mutate("workspace.action", { action: "set_description", workspace_id: id, description });
-        log("background " + (on !== false ? "on " : "off ") + id);
+        log("state " + (/^orca: (\w+)/.exec(description)?.[1] ?? "off") + " " + id);
       }
     }
     return listed;
@@ -604,7 +614,7 @@ if (import.meta.main) run(async () => {
       if (round !== mine) return refuse("watchdog replaced this round");
       return rpc(method, params);
     };
-    while (round === mine && (fileOpen || tabClose || wish || rename || picks.size || stale || due)) {
+    while (round === mine && (fileOpen || tabClose || wish || rename || picks.size || stale || due || (cached && promptChanges.size))) {
       step = fileOpen ? "open" : tabClose ? "close" : rename ? "rename" : wish ? "pick" : picks.size ? "pair" : "sweep";
       const started = stepAt = Date.now();
       if (fileOpen) {
@@ -662,6 +672,13 @@ if (import.meta.main) run(async () => {
         } catch (err: any) { log(err?.message ?? String(err)); }
         continue;
       }
+      if (promptChanges.size && cached) {
+        const changed = new Set(promptChanges);
+        promptChanges.clear();
+        try { await markStates(cached.projects, cached.all, mutate, changed); }
+        catch (err: any) { log(err?.message ?? String(err)); }
+        continue;
+      }
       const strip = wish;
       wish = undefined;
       if (!strip) await Bun.sleep(40); // a new tab is selected for a moment
@@ -683,7 +700,7 @@ if (import.meta.main) run(async () => {
           const projects = await list(all, started);
           let listed = new Map<string, any[]>();
           if (!only) {
-            try { listed = await markBackground(projects, all, mutate); }
+            try { listed = await markStates(projects, all, mutate); }
             catch (err: any) { log(err?.message ?? String(err)); }
           }
           await confirmPageCloses(all, pending, mutate);

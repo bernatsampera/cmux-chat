@@ -116,9 +116,9 @@ const uuid = () => crypto.randomUUID();
 const surface = { A: uuid(), B: uuid(), X: uuid(), SHELL: uuid() };
 // ---- synthetic transcripts ----
 const claudeFile = (id: string) => join(PROJ, `${id}.jsonl`);
-const claudeLines = (id: string, text: string, image = "") => [
-  { type: "user", uuid: uuid(), sessionId: id, cwd: OUT, timestamp: new Date().toISOString(), message: { role: "user", content: `question ${text}` } },
-  { type: "assistant", uuid: uuid(), sessionId: id, cwd: OUT, timestamp: new Date().toISOString(), message: { id: `msg_${text}`, role: "assistant", content: [{ type: "text", text: `answer ${text} ${image}` }] } },
+const claudeLines = (id: string, text: string, image = "", timestamp = new Date().toISOString()) => [
+  { type: "user", uuid: uuid(), sessionId: id, cwd: OUT, timestamp, message: { role: "user", content: `question ${text}` } },
+  { type: "assistant", uuid: uuid(), sessionId: id, cwd: OUT, timestamp, message: { id: `msg_${text}`, role: "assistant", content: [{ type: "text", text: `answer ${text} ${image}` }] } },
 ].map((l) => JSON.stringify(l) + "\n").join("");
 const SA = uuid(), SA2 = uuid(), SB = uuid(), SX = uuid(), SX2 = uuid(), SP2 = uuid();
 for (const [id, text] of [[SA, "A"], [SA2, "A2"], [SP2, "P2"]]) writeFileSync(claudeFile(id), claudeLines(id, text, "![x](https://evil.example/x.png)"));
@@ -561,7 +561,7 @@ check("F51", "it polls at once when visible, and never two at the same time", fe
 const surf = { C1: uuid(), C2: uuid(), TWO: uuid(), X: uuid(), EMPTY: uuid() };
 const q1 = `?cmux=${surf.C1}`;
 const SC1 = uuid(), SC1b = uuid(), SC2 = uuid(), SC3 = uuid(), SC4 = uuid();
-for (const [id, text] of [[SC1, "C1"], [SC1b, "C1b"], [SC3, "C3"], [SC4, "C4"]]) writeFileSync(claudeFile(id), claudeLines(id, text));
+for (const [id, text] of [[SC1, "C1"], [SC1b, "C1b"], [SC3, "C3"], [SC4, "C4"]]) writeFileSync(claudeFile(id), claudeLines(id, text, "", new Date(Date.now() - 300_000).toISOString()));
 await state();
 const firstClaim = JSON.stringify(store("claude").activeSessionsBySurface[surface.A]);
 s = await state(surf.C1);
@@ -616,9 +616,10 @@ writeFileSync(join(CLAUDE, "sessions", `${PC1}.json`), JSON.stringify({ pid: PC1
 check("F85", "a session file with a broken tail (a rewrite on a full disk): the session still shows", (await state(surf.C1)).session === SC1);
 claudeState(PC1, SC1);
 for (const status of ["busy", "idle", "shell", "waiting"]) {
-  claudeState(PC1, SC1, { status, statusUpdatedAt: 1234 });
+  const since = Date.now();
+  claudeState(PC1, SC1, { status, statusUpdatedAt: since });
   s = await state(surf.C1);
-  check("F78", `Claude says ${status}: the state has it, with its time`, s.session === SC1 && (s as any).status === status && (s as any).since === 1234, s);
+  check("F78", `Claude says ${status}: the state has it, with its time`, s.session === SC1 && (s as any).status === status && (s as any).since === since, s);
 }
 claudeState(PC1, SC1);
 const bg = await claude(surf.C1, SC3, false, { kind: "bg" });
@@ -673,6 +674,14 @@ check("F82", "Codex with no turn in its rollout: no state", (s as any).status ==
   claudeState(PC1, SC1, { status: "idle", statusUpdatedAt: Date.now() - 80_000 });
   const old = await until(async () => { const y = await chats(surf.C1); return y.rows[0]?.[4] === false && y; }, 4_000);
   check("F79", "a turn that ended under 70 s ago is new before the notice of cmux, an older one is not", Boolean(fresh && old), [fresh, old]);
+  appendFileSync(claudeFile(SC1), claudeLines(SC1, "another turn"));
+  const running = await state(surf.C1);
+  const ended = Date.now();
+  appendFileSync(claudeFile(SC1), JSON.stringify({ type: "system", subtype: "turn_duration", timestamp: new Date(ended).toISOString() }) + "\n");
+  const finished = await state(surf.C1);
+  const footer = await lineOf(finished);
+  check("F78", "a turn ending with a stale idle file shows just now in the footer", (running as any).status === "busy" &&
+    (finished as any).since === ended && footer === "done|\u2713 Done, your turn, just now", footer);
   check("F80", "a chat in no group: none", JSON.stringify(await chats(uuid())) === '{"rows":[]}');
   const gone = spawnSync("/usr/bin/true").pid;
   list({ pid: gone }); const dead = await chats(surf.C1);

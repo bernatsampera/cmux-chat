@@ -37,14 +37,14 @@ try {
     if (pid === child.pid) { attempts++; if (timeout) return ""; }
     return pidStart(pid);
   } }));
-  const { followSurface, backgroundTerminals } = await import("../lib/follow");
+  const { followSurface, terminalStates } = await import("../lib/follow");
   const procStart = pidStart(child.pid);
   assert.ok(procStart);
-  const status = (status: string) => fs.writeFileSync(join(sessions, child.pid + ".json"),
-    JSON.stringify({ kind: "interactive", pid: child.pid, sessionId, procStart, status }));
+  const status = (status: string, statusUpdatedAt?: number) => fs.writeFileSync(join(sessions, child.pid + ".json"),
+    JSON.stringify({ kind: "interactive", pid: child.pid, sessionId, procStart, status, statusUpdatedAt }));
   status("idle");
   fs.writeFileSync(CHATS_FILE, JSON.stringify({ pid: process.pid, projects: [{ id: "test", chats: [
-    { terminal: surface, title: "Test", unread: true, workspace: crypto.randomUUID() }] }] }));
+    { terminal: surface, title: "Test", unread: false, workspace: crypto.randomUUID() }] }] }));
   const append = (row: object) => fs.appendFileSync(transcript, JSON.stringify(row) + "\n");
   const launch = (content: unknown, extra = {}, name = typeof content === "string" && content.startsWith("MCP tool") ? "mcp__brain__exec" : "Agent") => {
     const id = crypto.randomUUID();
@@ -58,16 +58,25 @@ try {
   async function expectState(expected: string, background?: object) {
     const state = await followSurface(surface);
     assert.equal(state.status, expected);
+    assert.equal(state.chats?.[0]?.state, expected === "idle" ? "done" : ["waiting", "asked"].includes(expected) ? "waiting" : "working");
     assert.equal(state.chats?.[0]?.status, expected);
     assert.deepEqual(state.background, background);
     assert.deepEqual(state.chats?.[0]?.background, background);
-    assert.equal(backgroundTerminals(new Set([surface])).get(surface), expected === "idle" ? false : expected === "shell" || expected === "background" ? true : undefined);
+    assert.equal(terminalStates(new Set([surface])).get(surface), state.chats?.[0]?.state);
+    return state;
   }
   const pass = (name: string) => { results.push(name); console.log("PASS", name); };
   timeout = true;
-  backgroundTerminals(new Set([surface]));
+  terminalStates(new Set([surface]));
   const firstTry = attempts;
   timeout = false;
+  fs.writeFileSync(transcript, Buffer.alloc(5 << 20, 32));
+  const unknown = crypto.randomUUID();
+  const firstScan = terminalStates(new Set([surface, unknown]));
+  assert.equal(firstScan.has(surface), false);
+  assert.equal(firstScan.has(unknown), false);
+  fs.writeFileSync(transcript, "");
+  pass("a first pending scan and a terminal without an agent leave the marker alone");
   assert.equal((await followSurface(surface)).session, sessionId);
   assert.ok(attempts > firstTry);
   await Bun.sleep(5050);
@@ -97,6 +106,13 @@ try {
     status(value);
     await expectState(value);
   }
+  for (const key of ["questions", "terminals"]) {
+    fs.writeFileSync(common.MENUS_FILE, JSON.stringify({ pid: process.pid, terminals: [], [key]: [surface] }));
+    assert.equal((await followSurface(surface)).chats?.[0]?.state, "waiting");
+    assert.equal(terminalStates(new Set([surface])).get(surface), "waiting");
+  }
+  fs.writeFileSync(common.MENUS_FILE, JSON.stringify({ pid: process.pid, terminals: [] }));
+  pass("open questions and menus take priority in the strip and helper");
   status("idle");
   append({ type: "user", message: { content: [{ type: "text", text: notice("abc123", "completed") }] } });
   await expectState("background", { agents: 0, mcp: 1 });
@@ -136,8 +152,8 @@ try {
   assert.equal(pending.status, "background");
   assert.equal(pending.chats?.[0]?.status, "background");
   assert.deepEqual(pending.chats?.[0]?.background, { agents: 1, mcp: 0 });
-  assert.equal(backgroundTerminals(new Set([surface])).get(surface), undefined);
-  pass("an unfinished scan preserves page and strip counts and leaves the marker undecided");
+  assert.equal(terminalStates(new Set([surface])).get(surface), "working");
+  pass("an unfinished scan preserves page and strip counts and keeps the working marker");
   append({ type: "user", message: { content: notice("abc123", "completed") } });
   await expectState("idle");
   pass("read large transcripts in bounded polls without rereading old bytes");
@@ -162,6 +178,74 @@ try {
   await expectState("background", { agents: 1, mcp: 0 });
   assert.equal(reads.length, done);
   pass("cold scan recovers an open task before the last 8 MiB");
+  fs.renameSync(transcript, transcript + ".large");
+  const now = Date.now(), stale = now - 67 * 3600_000;
+  const row = (type: string, at: number, content: unknown, extra = {}) =>
+    append({ type, timestamp: new Date(at).toISOString(), message: { content }, ...extra });
+  const end = (at: number) => row("system", at, "", { subtype: "turn_duration" });
+  status("idle", stale);
+  end(now - 30_000);
+  row("user", now - 25_000, "Please check");
+  await expectState("busy");
+  row("assistant", now - 20_000, [{ type: "text", text: "Checking" }]);
+  assert.equal((await expectState("busy")).since, now - 20_000);
+  pass("a prompt and assistant reply after the last end override stale idle");
+  end(now - 10_000);
+  fs.appendFileSync(transcript, filler.repeat(640));
+  const ending = await followSurface(surface);
+  assert.equal(ending.pending, true);
+  assert.equal(ending.status, "busy");
+  assert.equal(ending.since, now - 20_000);
+  async function expectDone(at: number) {
+    const state = await expectState("idle");
+    assert.equal(state.since, at);
+    assert.equal(state.chats?.[0]?.since, at);
+    assert.equal((state.chats?.[0] as any).unread, true);
+  }
+  await expectDone(now - 10_000);
+  pass("a new turn end sets the done time and the unread dot");
+  row("user", now - 9000, [{ type: "tool_result", content: "ok" }]);
+  await expectState("busy");
+  row("user", now - 8000, [{ type: "text", text: "[Request interrupted by user for tool use]" }]);
+  await expectDone(now - 8000);
+  pass("a tool result resumes activity and an interrupt ends it");
+  for (const text of ["<command-name>/clear</command-name>", "<local-command-stdout>ok</local-command-stdout>", notice("abc", "completed")]) {
+    row("user", now - 7000, text);
+    row("user", now - 7000, [{ type: "text", text }]);
+  }
+  row("user", now - 7000, "internal", { isMeta: true });
+  row("assistant", now - 7000, "child", { isSidechain: true });
+  await expectDone(now - 8000);
+  pass("local commands, task notices, meta prompts and sidechains leave the turn done");
+  row("assistant", now - 6000, "reply");
+  row("system", now - 5000, "", { subtype: "stop_hook_summary", stopReason: "" });
+  await expectDone(now - 5000);
+  pass("a completed stop hook ends the turn");
+  fs.writeFileSync(transcript, "");
+  const abandoned = now - 11 * 60_000;
+  row("assistant", abandoned, "working");
+  await expectState("busy");
+  fs.utimesSync(transcript, abandoned / 1000, abandoned / 1000);
+  assert.equal((await expectState("idle")).since, stale);
+  pass("an unfinished turn expires after both activity and file writes stop");
+  row("user", now - 1000, "Please continue");
+  await expectState("busy");
+  for (const value of ["idle", "busy", "waiting", "shell"]) {
+    status(value, now);
+    assert.equal((await expectState(value)).since, now);
+  }
+  pass("a fresh session file keeps its status and time");
+  status("idle", stale);
+  fs.renameSync(transcript, transcript + ".abandoned");
+  fs.writeFileSync(transcript, filler.repeat(1280));
+  row("assistant", now - 4000, "reply");
+  end(now - 3000);
+  let state = await followSurface(surface);
+  assert.equal(state.pending, true);
+  for (let i = 0; state.pending && i < 10; i++) state = await followSurface(surface);
+  assert.ok(!state.pending);
+  await expectDone(now - 3000);
+  pass("a cold scan finds the recent turn end in a transcript larger than the tail");
 } finally {
   child.kill();
   await child.exited;

@@ -157,22 +157,23 @@ function bind(c: Claim, tabId: string, transcriptPath: string) {
   }
 }
 
-type Activity = { pending?: true; status?: string; background?: { agents: number; mcp: number } };
-interface State extends Activity { menu?: true; session: string | null; title: string; message: string | null; since?: number; chats?: Activity[]; plus?: boolean }
+type Activity = { state?: ChatState; pending?: true; status?: string; since?: number; background?: { agents: number; mcp: number } };
+interface State extends Activity { menu?: true; session: string | null; title: string; message: string | null; chats?: Activity[]; plus?: boolean }
 const none = (message: string | null, title = ""): State => ({ session: null, title, message });
 
-let menuCache: { modified: number; pid: number; terminals: Set<string> } | undefined;
-function hasMenu(surface: string) {
+let menuCache: { modified: number; pid: number; terminals: Set<string>; questions: Set<string> } | undefined;
+function terminalPrompt(surface: string) {
   try {
     const modified = statSync(MENUS_FILE).mtimeMs;
     if (menuCache?.modified !== modified) {
-      const { pid, terminals } = JSON.parse(readFileSync(MENUS_FILE, "utf8"));
+      const { pid, terminals, questions } = JSON.parse(readFileSync(MENUS_FILE, "utf8"));
       if (!Number.isSafeInteger(pid) || pid <= 0 || !Array.isArray(terminals)) return false;
-      menuCache = { modified, pid, terminals: new Set(terminals) };
+      menuCache = { modified, pid, terminals: new Set(terminals), questions: new Set(questions) };
     }
-    if (!menuCache.terminals.has(surface)) return false;
+    const menu = menuCache.terminals.has(surface);
+    if (!menu && !menuCache.questions.has(surface)) return false;
     process.kill(menuCache.pid, 0);
-    return true;
+    return menu ? "menu" : "question";
   } catch { return false; }
 }
 
@@ -184,7 +185,9 @@ export async function followSurface(surface: string): Promise<State> {
     lastLog.set(surface, line);
     console.log(`[orca-chat] ${new Date().toISOString()} terminal ${surface.slice(0, 8)}: ${state.session ? "session " + line.slice(0, 8) : line + why(surface)}`);
   }
-  if (hasMenu(surface)) state.menu = true;
+  const prompt = terminalPrompt(surface);
+  if (prompt === "menu") state.menu = true;
+  else if (prompt && state.session) state.status = "waiting";
   return { ...state, ...strip(surface, state, budget) };
 }
 
@@ -206,12 +209,13 @@ function strip(surface: string, state: State, budget: { bytes: number }) {
   if (!now || Date.now() - now.at > 1_500) agents.set(p.id, (now = { at: Date.now(), found: claims(new Set(p.chats.map((c) => c.terminal))) }));
   const chats = p.chats.map((c) => {
     const live = active(now!.found.filter((x) => x.leaf === c.terminal));
-    const activity = c.terminal === surface && live?.agent === "claude" && state.session === live.sessionId ? { status: state.status, background: state.background }
+    const raw = c.terminal === surface && live?.agent === "claude" && state.session === live.sessionId ? { status: state.status, since: state.since, pending: state.pending, background: state.background }
       : live && activityOf(live, budget);
+    const activity = chatActivity(c.terminal, raw);
     // Claude Code tells cmux "waiting for your input" only after 60 s, so a turn that just
     // ended counts as unread until that notice takes over.
-    const fresh = activity?.status === "idle" && Number(live?.since) > Date.now() - FRESH_DONE;
-    return { id: c.terminal, workspace: c.workspace, title: c.title, agent: live?.agent ?? c.agent, ...activity, since: live?.since, unread: c.unread || fresh };
+    const fresh = activity?.status === "idle" && Number(activity.since) > Date.now() - FRESH_DONE;
+    return { id: c.terminal, workspace: c.workspace, title: c.title, agent: live?.agent ?? c.agent, ...activity, unread: c.unread || fresh };
   });
   return { chats, plus: Boolean(p.folder) };
 }
@@ -311,20 +315,31 @@ export function claudeTerminals(terminals: Set<string>) {
   return leaves;
 }
 
-// An absent decision keeps the marker already in the workspace description.
-export function backgroundTerminals(terminals: Set<string>) {
+export type ChatState = "working" | "waiting" | "done";
+
+function chatState(status?: string): ChatState | undefined {
+  if (status === "busy" || status === "background" || status === "shell") return "working";
+  if (status === "waiting" || status === "asked") return "waiting";
+  if (status === "idle") return "done";
+}
+
+function chatActivity(terminal: string, raw?: Activity) {
+  if (!raw) return;
+  const prompt = terminalPrompt(terminal);
+  const status = prompt ? "waiting" : raw.status;
+  return { ...raw, status, menu: prompt === "menu" || undefined, state: chatState(status) };
+}
+
+// A missing agent or an unfinished first scan keeps the published state.
+export function terminalStates(terminals: Set<string>) {
   const found = claims(terminals), budget = { bytes: 4 << 20 };
-  const background = new Map<string, boolean>();
+  const states = new Map<string, ChatState>();
   for (const terminal of terminals) {
-    const here = found.filter(c => c.leaf === terminal), agent = active(here);
-    const activity = agent && activityOf(agent, budget);
-    if (!here.length) background.set(terminal, false);
-    else if (activity && !activity.pending) {
-      if (activity.status === "background" || activity.status === "shell") background.set(terminal, true);
-      else if (activity.status === "idle") background.set(terminal, false);
-    }
+    const agent = active(found.filter(c => c.leaf === terminal));
+    const activity = chatActivity(terminal, agent && activityOf(agent, budget));
+    if (activity?.state && !(activity.pending && activity.state === "done")) states.set(terminal, activity.state);
   }
-  return background;
+  return states;
 }
 
 function settle(found: Claim[], tabId: string, title: string, budget: { bytes: number }): State {
@@ -334,21 +349,52 @@ function settle(found: Claim[], tabId: string, title: string, budget: { bytes: n
   const path = c.path ?? (c.agent === "claude" ? claudePath(c.sessionId) : undefined);
   if (!path) return none("The session has no transcript yet. Send a message in the terminal.", title);
   bind(c, tabId, path);
-  return { session: c.sessionId, title, message: null, ...activityOf(c, budget, path), since: c.since };
+  return { session: c.sessionId, title, message: null, ...activityOf(c, budget, path) };
 }
 
 type TaskKind = "agents" | "mcp";
 interface TaskScan {
   process: string; ino: number; size: number; modified: number; offset: number;
+  turnEnd: number; activity: number;
   tools: Map<string, TaskKind>; parts: Buffer[]; open: Map<string, TaskKind>; back: number;
 }
 const taskScans = new Map<string, TaskScan>(), TASK_TAIL = 8 << 20;
 
-function applyTaskRow(line: Buffer, { open, tools }: TaskScan, start: number, sessionId: string) {
-  if (!['"tool_use"', '"tool_result"', "<task-notification>"].some(s => line.includes(s))) return;
+function trackTurn(row: any, scan: TaskScan) {
+  if (row.isSidechain) return;
+  const at = Date.parse(row.timestamp);
+  if (!Number.isFinite(at)) return;
+  if (row.type === "system") {
+    if (row.subtype === "turn_duration" || (row.subtype === "stop_hook_summary" &&
+        !row.stopReason && !row.hookErrors?.length && !row.hookAdditionalContext?.length)) {
+      scan.turnEnd = Math.max(scan.turnEnd, at);
+    }
+    return;
+  }
+  if (row.type === "user") {
+    const content = row.message?.content;
+    const parts = Array.isArray(content) ? content : [];
+    const text = typeof content === "string" ? content : parts.find(p => p?.type === "text")?.text;
+    if (typeof text === "string" && text.startsWith("[Request interrupted by user")) {
+      scan.turnEnd = Math.max(scan.turnEnd, at);
+      return;
+    }
+    if (row.isMeta || row.isCompactSummary) return;
+    if (!parts.some(p => p?.type === "tool_result")) {
+      if (typeof text !== "string" || !text.trim() ||
+          /^<(?:local-command-[\w-]+|command-name|command-message|command-args|bash-input|bash-stdout|bash-stderr|task-notification|system-reminder|agent-message)\b/.test(text.trimStart())) return;
+    }
+  } else if (row.type !== "assistant") return;
+  scan.activity = Math.max(scan.activity, at);
+}
+
+function applyTaskRow(line: Buffer, scan: TaskScan, start: number, sessionId: string) {
+  if (!['"user"', '"assistant"', '"system"', "<task-notification>"].some(s => line.includes(s))) return;
   let row;
   try { row = JSON.parse(line.toString()); } catch { return; }
   if (!row || (row.sessionId && row.sessionId !== sessionId)) return;
+  trackTurn(row, scan);
+  const { open, tools } = scan;
   function notice(text: string) {
     for (const [block] of text.matchAll(/<task-notification>[\s\S]*?<\/task-notification>/g)) {
       const id = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1];
@@ -383,16 +429,17 @@ function applyTaskRow(line: Buffer, { open, tools }: TaskScan, start: number, se
 
 const lastActivity = new Map<string, { session: string; activity: Activity }>();
 function activityOf(c: Claim, budget: { bytes: number }, path?: string): Activity {
-  if (c.agent !== "claude") return { status: c.status };
+  const reported = { status: c.status, since: c.since };
+  if (c.agent !== "claude") return reported;
   const session = [c.pid, c.start, c.sessionId].join("/");
   const previous = lastActivity.get(c.leaf);
-  const pending = (): Activity => ({ ...(previous?.session === session ? previous.activity : { status: c.status }), pending: true });
+  const pending = (): Activity => ({ ...(previous?.session === session ? previous.activity : reported), pending: true });
   const remember = (activity: Activity) => {
     if (lastActivity.size >= 256 && !previous) lastActivity.delete(lastActivity.keys().next().value!);
     lastActivity.set(c.leaf, { session, activity });
     return activity;
   };
-  if (c.status !== "idle") return remember({ status: c.status });
+  if (c.status !== "idle") return remember(reported);
   let fd: number | undefined;
   try {
     path ??= claudePath(c.sessionId);
@@ -404,7 +451,7 @@ function activityOf(c: Claim, budget: { bytes: number }, path?: string): Activit
     if (!scan || scan.process !== process || scan.ino !== ino || size < scan.size || (size === scan.size && mtimeMs !== scan.modified)) {
       if (taskScans.size >= 128) taskScans.delete(taskScans.keys().next().value!);
       const back = size > TASK_TAIL ? size : 0;
-      scan = { process, ino, size, modified: mtimeMs, offset: 0, back, tools: new Map(), parts: [], open: new Map() };
+      scan = { process, ino, size, modified: mtimeMs, offset: 0, back, turnEnd: 0, activity: 0, tools: new Map(), parts: [], open: new Map() };
       taskScans.set(path, scan);
     }
     scan.size = size;
@@ -426,7 +473,7 @@ function activityOf(c: Claim, budget: { bytes: number }, path?: string): Activit
         if (row.includes('"timestamp"')) {
           let time;
           try { time = Date.parse(JSON.parse(row.toString()).timestamp); } catch {}
-          if (time !== undefined && time <= start) {
+          if (time !== undefined && time <= start && time <= (c.since ?? start)) {
             scan.offset = pos + end + 1;
             scan.back = 0;
             break;
@@ -453,12 +500,16 @@ function activityOf(c: Claim, budget: { bytes: number }, path?: string): Activit
     }
     // Until we reach the end, a later row could still change the count.
     if (scan.offset < size) return pending();
+    if (scan.activity > Number(c.since) && scan.activity > scan.turnEnd &&
+        Math.max(scan.activity, mtimeMs) >= Date.now() - 10 * 60_000) {
+      return remember({ status: "busy", since: scan.activity });
+    }
     if (scan.open.size) {
       const background = { agents: 0, mcp: 0 };
       for (const kind of scan.open.values()) background[kind]++;
-      return remember({ status: "background", background });
+      return remember({ ...reported, status: "background", background });
     }
-    return remember({ status: "idle" });
+    return remember({ ...reported, since: scan.turnEnd > (c.since ?? 0) ? scan.turnEnd : c.since });
   } catch { return pending(); }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -466,8 +517,8 @@ function activityOf(c: Claim, budget: { bytes: number }, path?: string): Activit
 const questionCache = new Map<string, { stamp: string; open: boolean }>();
 function questionOf(c: Claim): boolean {
   // The session file can stay idle after a failed write. The transcript records
-  // when the question opens and closes. A busy session is already working.
-  if (c.agent !== "claude" || c.status === "busy") return false;
+  // when the question opens and closes.
+  if (c.agent !== "claude") return false;
   let fd: number | undefined;
   try {
     const path = claudePath(c.sessionId);
@@ -506,9 +557,9 @@ function questionOf(c: Claim): boolean {
   return false;
 }
 
-export function waitingQuestions(surfaces: Set<string>, verifyStart = false) {
+export function waitingQuestions(surfaces: Set<string>, verifyStart = false, prompts?: Set<string>) {
   const claude = claudeClaims(surfaces);
-  const questions = new Set(claude.filter(questionOf));
+  const questions = new Set(claude.filter(c => (prompts || c.status !== "busy") && questionOf(c)));
   const open = new Set([...questions].map(c => c.leaf));
   if (!open.size) return open;
   // Check for competing agents only on terminals with an open Claude question.
@@ -517,6 +568,10 @@ export function waitingQuestions(surfaces: Set<string>, verifyStart = false) {
     const agent = active(found.filter(c => c.leaf === surface));
     // Before moving the divider, check for PID reuse since the last cached poll.
     if (!agent || !questions.has(agent) || (verifyStart && pidStart(agent.pid) !== agent.start)) open.delete(surface);
+    else {
+      prompts?.add(surface);
+      if (agent.status === "busy") open.delete(surface); // Keep the existing resize rule.
+    }
   }
   return open;
 }
@@ -610,7 +665,9 @@ function show(id, text) {
   shown = id || text;
 }
 // The app shows "running" only while its transcript grows, and a long command writes nothing.
+const chatState = ${chatState.toString()};
 function words(s) {
+  const state = s.state || chatState(s.status);
   if (s.menu) return ["ask", "? A menu is open in the terminal below"];
   if (s.status === "background") {
     const { agents, mcp } = s.background;
@@ -619,8 +676,8 @@ function words(s) {
   }
   const min = Math.floor((Date.now() - s.since) / 60000);
   const ago = min >= 0 ? (min < 1 ? ", just now" : min < 60 ? ", " + min + " min ago" : ", " + Math.floor(min / 60) + " h ago") : "";
-  return s.status === "busy" ? ["busy", "Working"] : s.status === "idle" ? ["done", "\u2713 Done, your turn" + ago] : s.status === "shell" ? ["busy", "Working in the background: a shell command"]
-    : s.status === "waiting" || (s.status === "asked" && s.unread) ? ["ask", "? Waiting for your answer in the terminal"] : ["", ""];
+  return state === "working" && s.status !== "shell" ? ["busy", "Working"] : state === "done" ? ["done", "\u2713 Done, your turn" + ago] : s.status === "shell" ? ["busy", "Working in the background: a shell command"]
+    : state === "waiting" && (s.status !== "asked" || s.unread) ? ["ask", "? Waiting for your answer in the terminal"] : ["", ""];
 }
 function state(s) {
   const el = document.getElementById("state"), [kind, text] = s.menu || s.session ? words(s) : ["", ""];
