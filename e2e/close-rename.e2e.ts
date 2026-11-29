@@ -9,7 +9,7 @@
 // H07 A replacement page in another window, a missing workspace, or a changed workspace is overlooked.
 // H07 A terminal never seen with its page, or a helper with close-with-page disabled, triggers a close.
 // H04 Rename targets an unlisted workspace, loses user ownership, or changes quotes, shell text or newlines.
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pidStart } from "../lib/common";
@@ -30,6 +30,10 @@ async function fake(dir: string) {
       const event = readFileSync(join(dir, "event"), "utf8");
       if (event !== sent) console.log(sent = event);
     }, 30);
+    return;
+  }
+  if (verb === "open") {
+    appendFileSync(join(dir, "calls"), JSON.stringify({ method: verb, args: process.argv.slice(3) }) + "\n");
     return;
   }
   const params = JSON.parse(await Bun.stdin.text());
@@ -84,7 +88,7 @@ async function fake(dir: string) {
 }
 
 async function test() {
-  const dir = mkdtempSync(join(tmpdir(), "close-rename-")), uuid = () => crypto.randomUUID();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "close-rename-"))), uuid = () => crypto.randomUUID();
   const cli = join(dir, "cmux"), treeFile = join(dir, "tree"), log = join(dir, "helper.log");
   writeFileSync(cli, "#!" + process.execPath + "\nimport " + JSON.stringify(import.meta.path), { mode: 0o700 });
   const term = () => ({ type: "terminal", id: uuid() });
@@ -103,6 +107,8 @@ async function test() {
   ungrouped.workspace.panes[0].surfaces.push({ ...term(), selected_in_pane: true } as any);
   const shared = chat(), server = term();
   shared.workspace.panes.push({ id: uuid(), surfaces: [server] });
+  destination.workspace.panes[0].surfaces = [destination.terminal];
+  destination.workspace.panes.push({ id: uuid(), surfaces: [destination.browser] });
   const normal = chat(), replaced = chat(), extra = chat(), gone = chat(), altered = chat(), unseen = chat(), disabled = chat();
   const manual = [normal, replaced, extra, gone, altered, unseen];
   extra.workspace.panes.push({ id: uuid(), surfaces: [term()] });
@@ -141,6 +147,19 @@ async function test() {
     const close = calls().find(c => c.method === "workspace.close" && c.params.workspace_id === eventSpace.id);
     check("H01 the close waits for a second all-window tree 1.5 s later", Boolean(close) && close.at >= shut + 1500 && calls().some(c => c.method === "system.tree" && c.params.all_windows && c.at >= shut + 1500 && c.at <= close.at));
     check("H02 H03 mixed, moved, live and rescued workspaces survive", [orphan, mixed, moved, live, markdown, rescued].every(w => !closed(w.id)));
+    const file = join(dir, "project file.md"), vanished = join(dir, "gone.md");
+    writeFileSync(vanished, "");
+    renameSync(vanished, file);
+    const requestOpen = (terminal: string, file: string) => write(join(dir, "open.json"), { terminal, file, at: Date.now() });
+    const opens = () => calls().filter(c => c.method === "open");
+    requestOpen(server.id, file);
+    await Bun.sleep(350);
+    requestOpen(destination.terminal.id, vanished);
+    await Bun.sleep(350);
+    requestOpen(destination.terminal.id, file);
+    const opened = await wait(() => readFileSync(log, "utf8").includes("opened " + file + " next to chat " + destination.terminal.id));
+    const args = [file, "--workspace", destination.workspace.id, "--pane", destination.workspace.panes[1].id, "--focus", "true"];
+    check("H08 only the existing file and paired chat open, in the chat pane", opened && opens().length === 1 && JSON.stringify(opens()[0].args) === JSON.stringify(args));
     const request = (workspace: string, title: string) => write(join(dir, "rename.json"), { workspace, title, at: Date.now() });
     request(mixed.id, "unlisted");
     await Bun.sleep(350);

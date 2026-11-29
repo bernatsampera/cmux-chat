@@ -16,6 +16,8 @@ ok T3 "stdin" "$(run 'jq -r .model')" "M$R"
 ok T4 "its own path: nothing" "$(run "$HERE/bin/status-line")" ""
 a=$(date +%s); r="$(run 'sleep 60')"; ok T2 "a command that hangs: nothing" "$r" ""; ok T2 "and it ends in 10 s" "$(( $(date +%s) - a < 10 ))" 1
 ok T5 "color ends" "$(run $'printf "\\033[31ma\\n"')" $'\e[31ma'"$R"
-ok T6 "settings" "$(jq -r '[.tui,.statusLine.type]|join(" ")' "$HERE/cmux/claude-settings.json")" "fullscreen command"
+ok T6 "settings" "$(jq -r '[.tui // "inline",.statusLine.type]|join(" ")' "$HERE/cmux/claude-settings.json")" "inline command"
+ok T6 "thinking streams in the chat" "$(jq -r .showThinkingSummaries "$HERE/cmux/claude-settings.json")" true
+ok T6 "each Claude chat command uses them" "$(grep -o 'claude --[a-z-]*' "$HERE/cmux/cmux.json" | sort -u)" "claude --settings"
 ok T6 "the program is there" "$([ -x "$(jq -r --arg root "$HERE" '.statusLine.command | sub("__ROOT__"; $root)' "$HERE/cmux/claude-settings.json")" ] && echo yes)" yes
 echo "{\"passed\":$pass,\"failed\":$fail,\"results\":[${res%,}]}" > "$OUT/result.json"; echo "$pass passed, $fail failed"; echo "$OUT/result.json"; [ $fail = 0 ]

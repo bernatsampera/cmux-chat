@@ -14,7 +14,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {
@@ -34,7 +34,7 @@
                     "type": "terminal",
                     "name": "Claude",
                     "cwd": ".",
-                    "command": "__ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text",
+                    "command": "__ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --settings __HOME__/.config/cmux-chat/claude-settings.json --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text",
                     "focus": true
                   }
                 ]
@@ -54,7 +54,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {
@@ -74,7 +74,7 @@
                     "type": "terminal",
                     "name": "Claude",
                     "cwd": ".",
-                    "command": "__ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text --resume",
+                    "command": "__ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --settings __HOME__/.config/cmux-chat/claude-settings.json --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text --resume",
                     "focus": true
                   }
                 ]
@@ -94,7 +94,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {
@@ -114,7 +114,7 @@
                     "type": "terminal",
                     "name": "Claude",
                     "cwd": ".",
-                    "command": "d=$(git worktree list | fzf | cut -d\" \" -f1) && [ -n \"$d\" ] && cd \"$d\" && { __ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text; }",
+                    "command": "d=$(git worktree list | fzf | cut -d\" \" -f1) && [ -n \"$d\" ] && cd \"$d\" && { __ROOT__/bin/cmux-chat-open --new; CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude --settings __HOME__/.config/cmux-chat/claude-settings.json --plugin-dir __ROOT__/mods/tall-prompt --plugin-dir __ROOT__/mods/live-text; }",
                     "focus": true
                   }
                 ]
@@ -134,7 +134,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {
@@ -174,7 +174,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {
@@ -214,7 +214,7 @@
       "workspace": {
         "layout": {
           "direction": "vertical",
-          "split": 0.88,
+          "split": 0.82,
           "children": [
             {
               "pane": {

@@ -265,10 +265,12 @@ const SUB = uuid(), BAD = uuid(), at = (id: string, t: number) => utimesSync(rol
 writeFileSync(rollout(SUB), JSON.stringify({ type: "session_meta", payload: { id: SUB, cwd: OUT, base_instructions: { text: "x".repeat(30_000) }, source: { subagent: { other: "guardian" } } } }) + "\n");
 writeFileSync(rollout(BAD), '{"type":"session_meta","payl');
 at(SX, 1000); at(SX2, 2000); at(SUB, 3000); at(BAD, 500);
-const two = await agent(surface.X, "codex", true, openRollouts(SX, SX2, SUB, BAD));
+const two = await agent(surface.X, "codex", true, "process.chdir(" + JSON.stringify(OUT) + ");" + openRollouts(SX, SX2, SUB, BAD));
 const shows = async (id: string | null) => (await until(async () => { const x = await state(surface.X); return x.session === id && (id || x.message) && x; }, SLOW)) ?? (await state(surface.X));
 s = await shows(SX2);
 check("F74", "two rollout files, a subagent, and a bad one: the one that Codex wrote last, not the subagent", s.session === SX2, s);
+const codexPaths = await get(`/${token}/follow/paths?cmux=${surface.X}&session=${SX2}&paths=${encodeURIComponent(JSON.stringify(["agent-1.js"]))}`, { "x-orca-chat": "paths" });
+check("F90", "Codex files resolve in its live process folder", codexPaths.body === '["agent-1.js"]', codexPaths.body);
 at(SX, 4000);
 s = await shows(SX);
 check("F74", "the old conversation is written again (/resume): the chat follows", s.session === SX, s);
@@ -408,13 +410,27 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
   const actions: { path: string; header: string }[] = [];
   const chats = ["idle", "busy", "waiting", "unknown"].map((status, i) => ({ id: i ? status : "me", title: status, status }));
   win.fetch = async (path: string, init: RequestInit) => {
-    if (path.startsWith("follow/state")) return { ok: true, json: () => ({ session: null, chats }) };
+    if (path.startsWith("follow/state")) return { ok: true, json: () => ({ session: SA, chats }) };
     actions.push({ path, header: new Headers(init.headers).get("x-orca-chat")! });
-    return { ok: true };
+    return { ok: true, json: () => ["docs/test.md"] };
   };
   runInNewContext(script, { window: win, document: win.document, location: win.location, fetch: win.fetch,
     setTimeout: win.setTimeout, clearTimeout: win.clearTimeout, URLSearchParams, AbortSignal, performance });
   await Bun.sleep(0);
+  const frame = win.document.querySelector("iframe"), child = frame.contentWindow;
+  const answers: any[] = [], paths = ["docs/test.md", "missing.md"];
+  child.postMessage = (data: unknown, origin: string) => answers.push({ data, origin });
+  const ask = (source: any, origin: string) => win.dispatchEvent(new win.MessageEvent("message", { source, origin, data: { type: "orca-chat-paths", paths } }));
+  ask(win, win.location.origin);
+  ask(child, "https://foreign.test");
+  ask(child, win.location.origin);
+  await Bun.sleep(0);
+  const batch = new URL(actions[0]?.path ?? "", win.location.href);
+  check("F91", "PAGE checks the sending frame's session and returns only its reply", actions.length === 1 && actions[0].header === "paths" &&
+    batch.pathname.endsWith("/follow/paths") && batch.searchParams.get("cmux") === "me" && batch.searchParams.get("session") === SA &&
+    batch.searchParams.get("paths") === JSON.stringify(paths) && answers.length === 1 && answers[0].origin === win.location.origin &&
+    JSON.stringify(answers[0].data) === JSON.stringify({ type: "orca-chat-paths-ok", paths: [paths[0]] }), { actions, answers });
+  actions.length = 0;
   const tabs = [...win.document.querySelectorAll(".tab")], buttons = tabs.map(t => t.querySelector("b + button"));
   check("F79", "tabs and plus lighten on hover with a pointer and short transition, including dim names",
     followPage.body.includes(".tab,#plus{cursor:pointer;transition:background-color 120ms") &&
@@ -555,6 +571,38 @@ await claude(surf.C2, SC2, true); // no transcript yet
 s = await state(surf.C1);
 const upper = await state(surf.C1.toUpperCase());
 check("F60", "the surface shows its session, the id in upper or lower case", s.session === SC1 && upper.session === SC1, { s, upper });
+{
+  const cwd = join(OUT, "work"), file = join(OUT, "root.md"), requestFile = join(STATE, "open.json");
+  mkdirSync(cwd);
+  mkdirSync(join(OUT, ".git"));
+  writeFileSync(file, "");
+  writeFileSync(join(cwd, "local.ts"), "");
+  writeFileSync(join(HOME, "home.md"), "");
+  symlinkSync(import.meta.path, join(cwd, "outside.ts"));
+  claudeState(PC1, SC1, { cwd });
+  const good = ["local.ts", "root.md", "~/home.md", file];
+  const bad = ["../root.md", "outside.ts", import.meta.path, "./work", "missing.md"];
+  const endpoint = (action: string, path = good[0], terminal = surf.C1, session = SC1) => {
+    const q = new URLSearchParams({ cmux: terminal, session });
+    q.set(action === "open" ? "path" : "paths", action === "open" ? path : JSON.stringify([...good, ...bad]));
+    return `/${token}/follow/${action}?${q}`;
+  };
+  for (const action of ["paths", "open"]) {
+    const h = { "x-orca-chat": action }, url = endpoint(action);
+    const denied = await Promise.all([get(url), get(url, { ...h, "sec-fetch-site": "cross-site" }), get(url, { ...h, origin: "https://foreign.test" }),
+      get(url, { ...h, host: "foreign.test" }), get(url, h, "POST"), get(endpoint(action, good[0], surf.EMPTY), h), get(endpoint(action, good[0], surf.C1, SC2), h)]);
+    check("F90", action + " rejects untrusted requests and missing or stale sessions", denied.every(r => [403,404].includes(r.status)) && !existsSync(requestFile), denied.map(r => r.status));
+  }
+  const found = await get(endpoint("paths"), { "x-orca-chat": "paths" });
+  check("F90", "only regular files in the cwd or git root match", found.body === JSON.stringify(good), found.body);
+  const header = { "x-orca-chat": "open" };
+  const refused = await Promise.all(bad.map(path => get(endpoint("open", path), header)));
+  check("F90", "open rechecks traversal, outside files, symlinks, directories and missing files", refused.every(r => r.status === 404) && !existsSync(requestFile));
+  const opened = await get(endpoint("open", "root.md"), header);
+  const saved = existsSync(requestFile) && JSON.parse(readFileSync(requestFile, "utf8"));
+  check("F90", "open writes the real file and terminal privately", opened.status === 204 && saved?.terminal === surf.C1 && saved.file === realpathSync(file) && saved.at > 0 && perm(requestFile) === "600", saved);
+  claudeState(PC1, SC1);
+}
 const c3 = await open(`t-${SC1}`);
 check("F60", "the server finds the transcript: its history arrives", Boolean(await until(() => JSON.stringify(c3.events).includes("answer C1"), 5_000)), c3.events.map((e) => e.kind));
 c3.ws.close();
@@ -743,11 +791,11 @@ x = await chatOpen({ hang: true });
 check("F67", "cmux does not answer: it ends after 15 s, exit 0", x.code === 0 && /no answer/.test(x.err) && x.ms < 18_000 && noNav(x), x);
 const cfg = config("cmux.json");
 const layout = cfg.commands[0].workspace.layout, [top, bottom] = layout.children.map((c: any) => c.pane.surfaces);
-check("F71", "cmux.json: in each command the browser is the first child of a vertical split at 0.88, the terminal has the focus", cfg.commands.length === 6 && cfg.commands.every((c: any) => { const l = c.workspace.layout, [t, b] = l.children.map((x: any) => x.pane.surfaces); return l.direction === "vertical" && l.split === 0.88 && l.children.length === 2 && t.length === 1 && t[0].type === "browser" && !t[0].focus && b.length === 1 && b[0].type === "terminal" && b[0].focus === true; }), cfg);
+check("F71", "cmux.json: in each command the browser is the first child of a vertical split at 0.82, the terminal has the focus", cfg.commands.length === 6 && cfg.commands.every((c: any) => { const l = c.workspace.layout, [t, b] = l.children.map((x: any) => x.pane.surfaces); return l.direction === "vertical" && l.split === 0.82 && l.children.length === 2 && t.length === 1 && t[0].type === "browser" && !t[0].focus && b.length === 1 && b[0].type === "terminal" && b[0].focus === true; }), cfg);
 check("F71", "cmux.json: no key changes the default workspace, and each action and menu entry exists", JSON.stringify(Object.keys(cfg)) === '["app","commands","actions","workspaceGroups"]' && JSON.stringify(cfg.app) === '{"tabBarVisibility":"multiple-tabs","reorderOnNotification":false}' && Object.entries(cfg.actions).every(([k, a]: any) => k === "open-markdown" || a.type === "workspaceCommand" && cfg.commands.some((c: any) => c.name === a.commandName)) && Object.values(cfg.workspaceGroups.byCwd).every((g: any) => JSON.stringify(Object.keys(g)) === '["contextMenu"]' && g.contextMenu.every((m: any) => m.action === "newWorkspace" || cfg.actions[m.action])), Object.keys(cfg));
 writeFileSync(CDB, JSON.stringify({ fail: true }));
 const shell = await exec(CENV, "/bin/zsh", "-fc", bottom[0].command);
-check("F71", "the command of cmux.json starts claude also when cmux-chat-open fails, in the directory of the shell", shell.code === 0 && said.test(shell.err) && readFileSync(join(OUT, "claude-started.txt"), "utf8") === `1|${OUT}|--plugin-dir ${ROOT}/mods/tall-prompt --plugin-dir ${ROOT}/mods/live-text\n`, { shell, started: existsSync(join(OUT, "claude-started.txt")) && readFileSync(join(OUT, "claude-started.txt"), "utf8") });
+check("F71", "the command of cmux.json starts claude also when cmux-chat-open fails, in the directory of the shell", shell.code === 0 && said.test(shell.err) && readFileSync(join(OUT, "claude-started.txt"), "utf8") === `1|${OUT}|--settings ${require("node:os").homedir()}/.config/cmux-chat/claude-settings.json --plugin-dir ${ROOT}/mods/tall-prompt --plugin-dir ${ROOT}/mods/live-text\n`, { shell, started: existsSync(join(OUT, "claude-started.txt")) && readFileSync(join(OUT, "claude-started.txt"), "utf8") });
 check("F76", "cmux.json: the start page of each command is dark", cfg.commands.every((c: any) => { const u = c.workspace.layout.children[0].pane.surfaces[0].url; return u.startsWith("data:text/html;base64,") && /background:#1d1d1d/.test(atob(u.split(",")[1])); }), cfg.commands.map((c: any) => c.workspace.layout.children[0].pane.surfaces[0].url));
 { // The script of the page with a small fake document.
   const made: any[] = [], noteEl: any = { textContent: "" }, late: Function[] = [];

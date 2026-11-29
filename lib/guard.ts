@@ -6,7 +6,7 @@
 import { basename } from "node:path";
 import { readFileSync } from "node:fs";
 import { UUID, signLink } from "./common";
-import { PAGE, PLAIN_CLICK, followSurface, closeChat, pickChat, renameChat } from "./follow";
+import { PAGE, PLAIN_CLICK, followSurface, closeChat, projectFiles, pickChat, renameChat } from "./follow";
 import { liveJoin, liveServer } from "./live";
 import "./queue";
 
@@ -60,9 +60,21 @@ async function follow(url: URL): Promise<Response> {
 
 // A pick does something, so only the script of our own page can send it: an image or a link
 // in a chat has no such header, and another site may not set it.
-function stripAction(req: Request, url: URL, action: "pick" | "rename" | "close"): Response {
+function stripAction(req: Request, url: URL, action: "pick" | "rename" | "close" | "paths" | "open"): Response {
   const [from, to] = ["cmux", "to"].map((k) => (url.searchParams.get(k) ?? "").toLowerCase());
   if (req.headers.get("x-orca-chat") !== action || !["same-origin", null].includes(req.headers.get("sec-fetch-site"))) return new Response("forbidden", { status: 403 });
+  if (action === "paths" || action === "open") {
+    try {
+      const open = action === "open";
+      const paths = open ? [url.searchParams.get("path")] : JSON.parse(url.searchParams.get("paths") ?? "null");
+      const found = projectFiles(from, url.searchParams.get("session"), paths, open);
+      if (found && (!open || found.length)) {
+        const headers = { "cache-control": "no-store" };
+        return open ? new Response(null, { status: 204, headers }) : Response.json(found, { headers });
+      }
+    } catch {}
+    return new Response(null, { status: 404 });
+  }
   const ok = action === "pick" ? pickChat(from, to) : action === "close" ? closeChat(from, to) : renameChat(from, (url.searchParams.get("workspace") ?? "").toLowerCase(), url.searchParams.get("title"));
   return new Response(null, { status: ok ? 204 : 404, headers: { "cache-control": "no-store" } });
 }
@@ -107,6 +119,64 @@ p:has(+ .markdown-code){margin-bottom:4px}
 const FOCUS = `<script id="cmux-chat-focus">if (parent !== window) (${PLAIN_CLICK})(() => {
   parent.postMessage({type:"orca-chat-focus"}, location.origin);
 });</script>`;
+
+const PATHS = String.raw`<style>.orca-path{cursor:pointer}.orca-path:hover{text-decoration:underline}</style><script id="cmux-chat-paths">(() => {
+  if (window === parent) return;
+  const selector = '.msg .body :not(pre) > code', checked = new WeakMap();
+  const pathOf = code => code.textContent.replace(/:\d+(?::\d+)?$/, '');
+  function scan(nodes) {
+    const paths = new Set();
+    function check(code) {
+      if (!code.matches(selector) || code.closest('pre,.tool,a')) return;
+      const text = code.textContent;
+      if (checked.get(code) === text) return;
+      checked.set(code, text);
+      if (code.classList.contains('orca-path')) {
+        code.classList.remove('orca-path');
+        for (const attr of ['title','role','tabindex']) code.removeAttribute(attr);
+      }
+      const path = pathOf(code);
+      if (path && text.length <= 300 && !/\s/.test(text) && (path.includes('/') || /\.\w+$/.test(path))) paths.add(path);
+    }
+    for (const node of nodes) {
+      const code = (node.nodeType === 1 ? node : node.parentElement)?.closest('code');
+      if (code) check(code);
+      node.querySelectorAll?.(selector).forEach(check);
+    }
+    const batch = [...paths];
+    for (let i = 0; i < batch.length; i += 50)
+      parent.postMessage({type:'orca-chat-paths', paths:batch.slice(i, i + 50)}, location.origin);
+  }
+  new MutationObserver(records => {
+    const nodes = new Set();
+    for (const r of records) {
+      if (r.target.parentElement?.closest('code') || r.target.nodeName === 'CODE') nodes.add(r.target);
+      for (const n of r.addedNodes) nodes.add(n);
+    }
+    scan(nodes);
+  }).observe(document, {subtree:true, childList:true, characterData:true});
+  scan([document]);
+  window.addEventListener('message', e => {
+    if (e.origin !== location.origin || e.source !== parent || e.data?.type !== 'orca-chat-paths-ok' || !Array.isArray(e.data.paths)) return;
+    const paths = new Set(e.data.paths);
+    for (const code of document.querySelectorAll(selector)) {
+      const path = pathOf(code);
+      if (checked.get(code) !== code.textContent || !paths.has(path)) continue;
+      code.classList.add('orca-path');
+      code.title = 'Open ' + path;
+      code.setAttribute('role', 'link');
+      code.tabIndex = 0;
+    }
+  });
+  function activate(e) {
+    const code = e.target.closest?.('code.orca-path');
+    if (!code || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.type === 'click' ? e.button !== 0 : e.key !== 'Enter') return;
+    parent.postMessage({type:'orca-chat-open', path:pathOf(code)}, location.origin);
+  }
+  document.addEventListener('click', activate);
+  document.addEventListener('keydown', activate);
+})();</script>`;
 
 const BLOCKS = `<script id="cmux-chat-blocks">(() => {
   let pending = false;
@@ -198,7 +268,7 @@ async function harden(res: Response | undefined, host: string, sidecar = false) 
   if (!res?.headers.get("content-type")?.startsWith("text/html")) return res;
   const headers = new Headers(res.headers);
   headers.set("content-security-policy", `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://${host}; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'`);
-  const text = (await res.text()).replace("</head>", () => `${sidecar ? FOCUS + STICK + BLOCKS + UI + UI_STYLE + LOOK + LOOK_STYLE : ""}<style>:root{--font-size-base:16px!important;--font-size-code:14px!important}:is(${WIDE}){max-width:none!important;padding-left:16px;padding-right:16px}${TERMINAL}${sidecar ? BLOCK_STYLE : ""}#chat-card{display:none!important}</style></head>`);
+  const text = (await res.text()).replace("</head>", () => `${sidecar ? FOCUS + PATHS + STICK + BLOCKS + UI + UI_STYLE + LOOK + LOOK_STYLE : ""}<style>:root{--font-size-base:16px!important;--font-size-code:14px!important}:is(${WIDE}){max-width:none!important;padding-left:16px;padding-right:16px}${TERMINAL}${sidecar ? BLOCK_STYLE : ""}#chat-card{display:none!important}</style></head>`);
   return new Response(text, { status: res.status, headers });
 }
 
@@ -209,9 +279,11 @@ const serve = Bun.serve as any;
     ...options,
     async fetch(req: Request, server: any) {
       const url = new URL(req.url);
-      if (TOKEN && [`/${TOKEN}/follow`, `/${TOKEN}/follow/state`, `/${TOKEN}/follow/pick`, `/${TOKEN}/follow/rename`, `/${TOKEN}/follow/close`, "/cmux-open"].includes(url.pathname)) {
+      if (TOKEN && [`/${TOKEN}/follow`, `/${TOKEN}/follow/state`, `/${TOKEN}/follow/pick`, `/${TOKEN}/follow/rename`, `/${TOKEN}/follow/close`, `/${TOKEN}/follow/open`, `/${TOKEN}/follow/paths`, "/cmux-open"].includes(url.pathname)) {
         if (!trusted(req) || req.method !== "GET") return new Response("forbidden", { status: 403 });
         if (url.pathname === "/cmux-open") return openLink(url);
+        if (url.pathname.endsWith("/paths")) return stripAction(req, url, "paths");
+        if (url.pathname.endsWith("/open")) return stripAction(req, url, "open");
         if (url.pathname.endsWith("/pick")) return stripAction(req, url, "pick");
         if (url.pathname.endsWith("/close")) return stripAction(req, url, "close");
         if (url.pathname.endsWith("/rename")) return stripAction(req, url, "rename");

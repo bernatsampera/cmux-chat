@@ -7,9 +7,9 @@
 // page shows as a strip (lib/follow.ts), and it opens the chat that was picked there.
 import { config } from "./config";
 import { spawn } from "node:child_process";
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
-import { CHATS_FILE, CLOSE_FILE, CODEX_DIR, MENUS_FILE, DATA_DIR, PICK_FILE, RENAME_FILE, validTitle, STATE_DIR, UUID, ensureStateDir, readStore, Refusal, refuse, run, writePrivate, type Chat, type Project } from "./common";
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync, readSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { CHATS_FILE, CLOSE_FILE, OPEN_FILE, CODEX_DIR, MENUS_FILE, DATA_DIR, PICK_FILE, RENAME_FILE, validTitle, STATE_DIR, UUID, ensureStateDir, readStore, Refusal, refuse, run, writePrivate, type Chat, type Project } from "./common";
 import { backgroundTerminals, claudeTerminals, waitingQuestions } from "./follow";
 
 // The second form is the one-time link, until the page has followed it.
@@ -546,6 +546,16 @@ if (import.meta.main) run(async () => {
     await mutate("workspace.select", { workspace_id });
     return "selected";
   }
+  let openAt = Date.now(), fileOpen: { terminal: string; file: string } | undefined;
+  setInterval(() => {
+    let request;
+    try { request = JSON.parse(readFileSync(OPEN_FILE, "utf8")); } catch { return; }
+    if (!request || !(request.at > openAt) || !UUID.test(request.terminal) || typeof request.file !== "string" || !isAbsolute(request.file)) return;
+    openAt = request.at;
+    fileOpen = request;
+    work();
+  }, 100);
+
   let closeAt = Date.now(), tabClose: { workspace: string; terminal: string } | undefined;
   setInterval(() => {
     let request;
@@ -594,9 +604,21 @@ if (import.meta.main) run(async () => {
       if (round !== mine) return refuse("watchdog replaced this round");
       return rpc(method, params);
     };
-    while (round === mine && (tabClose || wish || rename || picks.size || stale || due)) {
-      step = tabClose ? "close" : rename ? "rename" : wish ? "pick" : picks.size ? "pair" : "sweep";
+    while (round === mine && (fileOpen || tabClose || wish || rename || picks.size || stale || due)) {
+      step = fileOpen ? "open" : tabClose ? "close" : rename ? "rename" : wish ? "pick" : picks.size ? "pair" : "sweep";
       const started = stepAt = Date.now();
+      if (fileOpen) {
+        const { terminal, file } = fileOpen;
+        fileOpen = undefined;
+        try {
+          const pair = pairFor(await read(), terminal);
+          if (pair && round === mine && realpathSync(file) === file && statSync(file).isFile()) {
+            await cmux(["open", file, "--workspace", pair.term.workspace, "--pane", pair.page.pane, "--focus", "true"]);
+            log("opened " + file + " next to chat " + terminal);
+          }
+        } catch (err: any) { log(err?.message ?? String(err)); }
+        continue;
+      }
       if (tabClose) {
         const { workspace, terminal } = tabClose;
         tabClose = undefined;

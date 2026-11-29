@@ -1,8 +1,8 @@
 // Show the live session and project tabs for one cmux surface.
-import { closeSync, fstatSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, fstatSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { AGENTS, CHATS_FILE, CLOSE_FILE, MENUS_FILE, CLAUDE_DIR, CODEX_DIR, PICK_FILE, RENAME_FILE, validTitle, Refusal, SESSION_ID, UUID, claudeLive, pidStart, processSurface, ps, readStore, sh, writePrivate, writeStore, type Agent, type Project } from "./common";
+import { dirname, isAbsolute, join, resolve, relative } from "node:path";
+import { AGENTS, CHATS_FILE, CLOSE_FILE, OPEN_FILE, MENUS_FILE, CLAUDE_DIR, CODEX_DIR, PICK_FILE, RENAME_FILE, validTitle, Refusal, SESSION_ID, UUID, claudeLive, pidStart, processSurface, ps, readStore, sh, writePrivate, writeStore, type Agent, type Project } from "./common";
 
 interface Claim { leaf: string; agent: Agent; sessionId: string; pid: number; start: string; cwd: string; path?: string; status?: string; since?: number }
 
@@ -99,7 +99,7 @@ function claudeClaims(wanted: Set<string>): Claim[] {
     // procStart also shows a dead process, or a reused pid.
     const start = wanted.has(leaf) ? cachedStart(pid) : "";
     if (!start || start.replace(/\s+/g, " ") !== live.procStart.replace(/\s+/g, " ")) continue;
-    out.push({ leaf, agent: "claude", sessionId: live.sessionId, pid, start, cwd: live.cwd ?? "/", status: live.status, since: live.statusUpdatedAt });
+    out.push({ leaf, agent: "claude", sessionId: live.sessionId, pid, start, cwd: live.cwd ?? "", status: live.status, since: live.statusUpdatedAt });
   }
   return out;
 }
@@ -119,7 +119,7 @@ function codexClaims(wanted: Set<string>): Claim[] {
     const path = currentRollout(files);
     let turn = {};
     try { if (path) turn = codexTurn(path, pid, start); } catch {}
-    out.push({ ...turn, leaf, agent: "codex", sessionId: path?.match(ROLLOUT)![1] ?? "", pid, start, cwd: open.match(/^fcwd\nn(.*)$/m)?.[1] ?? "/", path });
+    out.push({ ...turn, leaf, agent: "codex", sessionId: path?.match(ROLLOUT)![1] ?? "", pid, start, cwd: open.match(/^fcwd\nn(.*)$/m)?.[1] ?? "", path });
   }
   return out;
 }
@@ -235,6 +235,49 @@ export function renameChat(from: string, workspace: string, title: string | null
   if (!validTitle(title) || !project(from)?.chats.some(c => c.workspace === workspace)) return false;
   writePrivate(RENAME_FILE, JSON.stringify({ workspace, title, at: Date.now() }));
   return true;
+}
+const rootsByCwd = new Map<string, string[]>();
+function projectRoots(cwd: string) {
+  const root = realpathSync(cwd);
+  let roots = rootsByCwd.get(root);
+  if (!roots) {
+    roots = [root];
+    for (let dir = root; ; dir = dirname(dir)) {
+      if (existsSync(join(dir, ".git"))) {
+        if (dir !== root) roots.push(dir);
+        break;
+      }
+      if (dirname(dir) === dir) break;
+    }
+    rootsByCwd.set(root, roots);
+  }
+  return roots;
+}
+
+export function projectFiles(terminal: string, session: string | null, paths: unknown, open: boolean) {
+  if (!UUID.test(terminal) || !session || !Array.isArray(paths) || paths.length > 50) return;
+  const c = active(claims(new Set([terminal])));
+  if (!c || c.sessionId !== session || !c.cwd || !isAbsolute(c.cwd) || !(c.path || claudePath(session))) return;
+  const roots = projectRoots(c.cwd), found: string[] = [];
+  for (const path of paths) {
+    if (typeof path !== "string" || !path || path.length > 300 || /\s/.test(path) ||
+        !(path.includes("/") || /\.\w+$/.test(path)) || path.split("/").includes("..")) continue;
+    const name = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+    for (const root of roots) {
+      let file: string;
+      try {
+        file = realpathSync(resolve(root, name));
+        if (!roots.some(r => {
+          const inside = relative(r, file);
+          return inside !== ".." && !inside.startsWith("../");
+        }) || !statSync(file).isFile()) continue;
+      } catch { continue; }
+      if (open) writePrivate(OPEN_FILE, JSON.stringify({ terminal, file, at: Date.now() }));
+      found.push(path);
+      break;
+    }
+  }
+  return found;
 }
 // For the log: the Claude processes of this terminal, read again without the cache.
 function why(surface: string): string {
@@ -489,7 +532,7 @@ const CODEX = icon("#10a37f", 1.2, "M8 1.8l4.9 2.8v5.7L8 13.2l-4.9-2.9V4.6L8 1.8
 // --bar is the height of the strip at the top, --foot of the state line at the bottom.
 // Both documents use the same rules so selecting text keeps the keyboard in the page.
 export const PLAIN_CLICK = `(focus, extra = '') => {
-  const controls = 'a,button,input,textarea,select,summary,label,[contenteditable],[role=button],[tabindex],.code-copy,.cc-copy' + extra;
+  const controls = 'a,button,input,textarea,select,summary,label,[contenteditable],[role=button],[tabindex],.code-copy,.cc-copy,.orca-path' + extra;
   const plain = e => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.target.closest(controls);
   let down, timer;
   function cancel() { clearTimeout(timer); down = null; }
@@ -749,6 +792,27 @@ function focusTerminal() {
   pick(me);
 }
 (${PLAIN_CLICK})(focusTerminal, ',.tab,#plus');
+window.addEventListener('message', async e => {
+  if (e.origin !== location.origin) return;
+  const type = e.data?.type;
+  if (type !== 'orca-chat-paths' && type !== 'orca-chat-open') return;
+  for (const [session, frame] of frames) {
+    if (frame.contentWindow !== e.source) continue;
+    const check = type === 'orca-chat-paths', action = check ? 'paths' : 'open';
+    if (check ? !Array.isArray(e.data.paths) || e.data.paths.length > 50 :
+        session !== wanted || frame.className !== 'on' || typeof e.data.path !== 'string') return;
+    const query = new URLSearchParams({cmux: me, session});
+    query.set(check ? 'paths' : 'path', check ? JSON.stringify(e.data.paths) : e.data.path);
+    try {
+      const res = await fetch('follow/' + action + '?' + query, {headers: {'x-orca-chat': action}});
+      if (check && res.ok) {
+        const paths = await res.json();
+        if (frames.get(session) === frame) e.source.postMessage({type:'orca-chat-paths-ok', paths}, location.origin);
+      }
+    } catch {}
+    return;
+  }
+});
 window.addEventListener('message', e => {
   const iframe = frames.get(wanted);
   if (iframe && iframe.className === 'on' && e.source === iframe.contentWindow &&

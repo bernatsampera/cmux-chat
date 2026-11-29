@@ -73,13 +73,25 @@ function advance(ms: number) {
   }
   now = end;
 }
-const picks: string[] = [];
+const picks: string[] = [], opened: string[] = [];
+const batches: string[][] = [];
 win.fetch = async (path: string, options: any) => {
   if (path.startsWith("follow/state")) {
     polls++;
     return { ok: true, json: async () => ({ session, chats: [me, "other"].map(id => ({ id, title: id })) }) };
   }
   const url = new URL(path, base);
+  if (url.pathname.endsWith("/paths") || url.pathname.endsWith("/open")) {
+    assert.equal(url.searchParams.get("session"), "first");
+    assert.equal(url.searchParams.get("cmux"), me);
+    if (options.headers["x-orca-chat"] === "paths") {
+      batches.push(JSON.parse(url.searchParams.get("paths")!));
+      return { ok: true, json: () => ["docs/chat.md"] };
+    }
+    assert.equal(options.headers["x-orca-chat"], "open");
+    opened.push(url.searchParams.get("path")!);
+    return { ok: true };
+  }
   assert.equal(url.pathname, "/focus-test/follow/pick");
   assert.equal(url.searchParams.get("cmux"), me);
   assert.equal(options.headers["x-orca-chat"], "pick");
@@ -187,6 +199,23 @@ await check("strip picks and double click rename keep their timing", () => {
   advance(1); assert.deepEqual(take(), [me]);
   click(own); advance(80); click(own); event(own, "dblclick"); advance(500);
   assert.equal(doc.activeElement, doc.querySelector(".tab.me input")); assert.deepEqual(take(), []);
+});
+await Bun.sleep(0);
+const pathScript = chat.document.querySelector("#cmux-chat-paths").textContent;
+chat.postMessage = (data: any, origin: string) => chat.dispatchEvent(new chat.MessageEvent("message", { source: win, origin, data }));
+runInNewContext(pathScript, { ...context(chat), MutationObserver: chat.MutationObserver });
+body.insertAdjacentHTML("beforeend", '<div class="msg"><div class="body"><p><code>docs/chat.md:7:2</code><code>word</code><code>a b.md</code><code>missing.ts</code></p><pre><code>block.ts</code></pre><div class="tool"><p><code>tool.ts</code></p></div></div></div>');
+await Bun.sleep(0);
+body.querySelector(".msg p").append(chat.document.createTextNode("more"));
+await Bun.sleep(0);
+await check("inline paths are checked once and only confirmed files open without focusing the terminal", () => {
+  assert.deepEqual(batches, [["docs/chat.md", "missing.ts"]]);
+  const links = body.querySelectorAll(".orca-path");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].title, "Open docs/chat.md");
+  click(links[0]); advance(400);
+  assert.deepEqual(opened, ["docs/chat.md"]);
+  assert.deepEqual(take(), []);
 });
 await Bun.sleep(0);
 session = "second";
