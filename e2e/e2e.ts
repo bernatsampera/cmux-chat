@@ -21,6 +21,7 @@
 //   F82 (Codex) A turn that runs, ended, or was interrupted shows another state. A turn of a process that is gone counts. A long turn, a cut line, a new file, or words of the task in a text break it. "Waiting" stays after the answer, or is that of another process.
 //   F80 (the strip) It shows for a chat that is in no group, when the list is missing, broken, or of a helper that is gone, or it goes away after one bad poll. Then the state words must stay. The strip or the words hide a part of the chat. A line between the chat and the terminal.
 //   F81 (the pick) It works without the token, for a foreign Host, Origin, or site, for a POST, for an image or a link in a chat (no header), for a terminal that is not in the list or is of another group. The file can be read by others. The page with the strip can write something else.
+//   F86 (the move) It works without its header or from another site, accepts different projects, a non-chat workspace, itself, a bad side, or a non-UUID. A click after no drag stops picking, a drag also picks, the plus becomes draggable, or the drop marker and optimistic order are wrong.
 //   F85 A full disk leaves Claude Code's session file with a broken tail ("}}"): the chat says there is no session.
 //   F76 (the flash) The start page of a new chat is white. The frame of a chat shows before it has loaded, the old chat goes away too early, a slow frame that is not wanted any more takes the page, a message stays hidden, or a frame is never shown.
 //   F75 cmux.json: the Codex commands start Codex with the shared daemon (the daemon has the rollout, so there is no chat) or in the alternate screen, or Codex does not start when cmux-chat-open fails.
@@ -61,6 +62,9 @@
 //   F50 A switch makes a new frame, so the scroll is lost. More than 5 frames stay.
 //   F51 It polls too often while hidden, polls twice at the same time, or stops after an error.
 //   F52 A title or a message from a terminal becomes HTML.
+//   F91 (chat paths) Plain-text absolute, home, relative, or based paths stay inert, punctuation or a line suffix becomes part of the path, or existing inline code paths stop working.
+//   F91 (chat paths) A named folder resolves the wrong later file, an ambiguous bare name is guessed, or a confirmed click opens a different file from the one the server checked.
+//   F91 (chat paths) Traversal, a directory, a missing file, a file outside home, or a home symlink that escapes home is accepted. Missing headers or cross-site requests bypass the route checks.
 //
 // Run: bun e2e/e2e.ts   (needs bin/install first)
 // Output: $ORCA_CHAT_E2E_OUT/<time>/result.json, server.log, page-follow.html, page-chat.html, cmux-calls.json
@@ -358,7 +362,7 @@ check("F34", "the token is not in the server log", log.length > 0 && !log.includ
 const script = followPage.body.match(/<script>([\s\S]*)<\/script>/)![1];
 const frames: any[] = [], made: any[] = [], timers: Function[] = [];
 const noteEl: any = { textContent: "" }, stateEl: any = { textContent: "" };
-const element = () => { const e: any = { className: "", textContent: "", children: [], style: {}, setAttribute() {}, focus() {}, select() { e.selected = true; }, append: (...nodes: any[]) => nodes.forEach(c => { c.parent = e; e.children.push(c); }), insertBefore(c: any, at: any) { c.remove(); e.children.splice(at ? e.children.indexOf(at) : e.children.length, 0, c); c.parent = e; }, remove() { const i = e.parent?.children.indexOf(e) ?? -1; if (i >= 0) e.parent.children.splice(i, 1); }, scrollIntoView: () => (scrolled = e) }; return e; };
+const element = () => { const e: any = { className: "", textContent: "", children: [], style: {}, dataset: {}, setAttribute() {}, focus() {}, select() { e.selected = true; }, append: (...nodes: any[]) => nodes.forEach(c => { c.parent = e; e.children.push(c); }), insertBefore(c: any, at: any) { c.remove(); e.children.splice(at ? e.children.indexOf(at) : e.children.length, 0, c); c.parent = e; }, remove() { const i = e.parent?.children.indexOf(e) ?? -1; if (i >= 0) e.parent.children.splice(i, 1); }, scrollIntoView: () => (scrolled = e) }; return e; };
 let scrolled: any;
 const ids: Record<string, any> = { note: noteEl, state: stateEl, rename: element(), bar: element(), tabs: element(), plus: element() };
 const doc: any = { visibilityState: "visible", title: "", getElementById: (id: string) => ids[id], createElement: (tag: string) => { if (tag !== "iframe") return element(); const f: any = { tag, className: "", src: "", remove() { frames.splice(frames.indexOf(f), 1); } }; made.push(f); return f; }, body: { append: (f: any) => (frames.push(f), f.onload()) }, addEventListener: (type: string, fn: Function) => { if (type === "visibilitychange") doc.wake = fn; } };
@@ -396,8 +400,11 @@ check("F77", "one poll with no session: the chat stays", visible()[0] === `s/t-$
 for (let i = 0; i < 4; i++) await tick();
 check("F09", "the page hides the chat and shows the text for a shell", visible().length === 0 && /No Claude Code/.test(noteEl.textContent), noteEl.textContent);
 const lineOf = async (x: object) => { const keep = fake; fake = { session: SA, title: "", message: null, ...x }; await tick(); fake = keep; return stateEl.className + "|" + stateEl.textContent; };
-const lines = { busy: await lineOf({ status: "busy", since: Date.now() - 999e3 }), idle: await lineOf({ status: "idle", since: Date.now() - 185e3 }), now: await lineOf({ status: "idle", since: Date.now() }), shell: await lineOf({ status: "shell" }), waiting: await lineOf({ status: "waiting" }), other: await lineOf({ status: "<b>" }), codex: await lineOf({}) };
-check("F78", "the words of the page for each state, and none for an unknown word", lines.busy === "busy|Working" && lines.idle === "done|\u2713 Done, your turn, 3 min ago" && lines.now === "done|\u2713 Done, your turn, just now" && /^busy\|Working in the background/.test(lines.shell) && /^ask\|.*Waiting/.test(lines.waiting) && lines.other === "|" && lines.codex === "|", lines);
+const tasks = { status: "background", background: { agents: 2, mcp: 1 } };
+const shellWords = "Your turn. Still running in the background: a shell command";
+const taskWords = "Your turn. Still running in the background: 2 agents, 1 MCP task";
+const lines = { tasks: await lineOf(tasks), busy: await lineOf({ status: "busy", since: Date.now() - 999e3 }), idle: await lineOf({ status: "idle", since: Date.now() - 185e3 }), now: await lineOf({ status: "idle", since: Date.now() }), shell: await lineOf({ status: "shell" }), waiting: await lineOf({ status: "waiting" }), other: await lineOf({ status: "<b>" }), codex: await lineOf({}) };
+check("F78", "the words of the page for each state, and none for an unknown word", lines.busy === "busy|Working" && lines.idle === "done|\u2713 Done, your turn, 3 min ago" && lines.now === "done|\u2713 Done, your turn, just now" && lines.shell === "background|" + shellWords && lines.tasks === "background|" + taskWords && followPage.body.includes("#state.background{color:#8be9fd}") && /^ask\|.*Waiting/.test(lines.waiting) && lines.other === "|" && lines.codex === "|", lines);
 check("F78 F80", "the strip is at the top, the words are at the bottom, and the chat is between them", /iframe\{position:fixed;inset:var\(--bar\) 0 var\(--foot\);width:100%;height:calc\(100% - var\(--bar\) - var\(--foot\)\)/.test(followPage.body) && /has\(#bar\.tabs\)\{--bar:32px\}:root:has\(#state:not\(:empty\)\)\{--foot:28px\}/.test(followPage.body) && /#bar\{position:fixed;inset:0 0 auto;height:var\(--bar\)/.test(followPage.body) && /#state\{position:fixed;inset:auto 0 0;height:var\(--foot\)/.test(followPage.body) && /<div id="plus"[^>]*>\+<\/div><\/div><div id="note"><\/div><div id="state"><\/div>/.test(followPage.body));
 const barOf = async (x: object) => { fake = { session: SA, title: "", message: null, ...x }; await tick(); return ids.bar.className; };
 check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" && stateEl.textContent === "" && (await barOf({ status: "busy" })) === "" && stateEl.textContent === "Working" && (await barOf({ chats: [], status: "idle" })) === "" && stateEl.textContent.includes("Done"));
@@ -408,7 +415,7 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
   const win = new JSDOM(followPage.body, { url: "http://localhost/test/follow?cmux=me" }).window;
   win.HTMLElement.prototype.scrollIntoView = () => {};
   const actions: { path: string; header: string }[] = [];
-  const chats = ["idle", "busy", "waiting", "unknown"].map((status, i) => ({ id: i ? status : "me", title: status, status }));
+  const chats = ["idle", "busy", "waiting", "unknown", "shell"].map((status, i) => ({ id: i ? status : "me", workspace: `workspace-${status}`, title: status, status }));
   win.fetch = async (path: string, init: RequestInit) => {
     if (path.startsWith("follow/state")) return { ok: true, json: () => ({ session: SA, chats }) };
     actions.push({ path, header: new Headers(init.headers).get("x-orca-chat")! });
@@ -429,7 +436,42 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
   check("F91", "PAGE checks the sending frame's session and returns only its reply", actions.length === 1 && actions[0].header === "paths" &&
     batch.pathname.endsWith("/follow/paths") && batch.searchParams.get("cmux") === "me" && batch.searchParams.get("session") === SA &&
     batch.searchParams.get("paths") === JSON.stringify(paths) && answers.length === 1 && answers[0].origin === win.location.origin &&
-    JSON.stringify(answers[0].data) === JSON.stringify({ type: "orca-chat-paths-ok", paths: [paths[0]] }), { actions, answers });
+    JSON.stringify(answers[0].data) === JSON.stringify({ type: "orca-chat-paths-ok", paths: [paths[0]], asked: [] }), { actions, answers });
+  const parsedChat = new JSDOM(chatPage.body), pathSource = parsedChat.window.document.querySelector("#cmux-chat-paths")?.textContent;
+  const pathPage = new JSDOM("<iframe></iframe>", { url: "http://localhost/test/follow" }), pathParent = pathPage.window;
+  const pathChild = pathParent.document.querySelector("iframe")!.contentWindow!;
+  pathChild.document.body.innerHTML = `<div class="msg"><div class="body">
+    <p>Open docs/local.ts.</p><p>Open /Users/test/plain.md:12, and ~/home.md;</p>
+    <p>The files are in /Users/test/archive-plan/: dashboard/proposal.md, brain/proposal.md, migration/proposal.md and admin-agent/proposal.md, each folder also with a ledger.md and a before-measure.txt.</p>
+    <p><code>docs/chat.md:7:2</code></p><pre>/Users/test/pre.md</pre><a>/Users/test/link.md</a><input value="/Users/test/input.md">
+  </div></div>`;
+  const pathBatches: any[][] = [], openedPaths: string[] = [];
+  pathParent.postMessage = (data: any, origin: string) => {
+    if (data.type === "orca-chat-open") return void openedPaths.push(data.path);
+    if (data.type !== "orca-chat-paths") return;
+    pathBatches.push(data.paths);
+    const confirmed = data.paths.flatMap((ask: any) => {
+      if (ask === "docs/chat.md") return [ask];
+      let file = "";
+      if (!ask.base && ask.path === "docs/local.ts") file = "/project/docs/local.ts";
+      if (!ask.base && ask.path === "/Users/test/plain.md") file = ask.path;
+      if (!ask.base && ask.path === "~/home.md") file = "/Users/test/home.md";
+      if (ask.base === "/Users/test/archive-plan/" && /^[\w-]+\/proposal\.md$/.test(ask.path)) file = ask.base + ask.path;
+      return file ? [{ id: ask.id, file }] : [];
+    });
+    pathChild.setTimeout(() => pathChild.dispatchEvent(new pathChild.MessageEvent("message", { source: pathParent, origin, data: { type: "orca-chat-paths-ok", paths: confirmed, asked: data.paths.map((ask: any) => ask?.id).filter(Boolean) } })), 0);
+  };
+  if (pathSource) runInNewContext(pathSource, { window: pathChild, parent: pathParent, document: pathChild.document, location: pathChild.location, MutationObserver: pathChild.MutationObserver });
+  await Bun.sleep(0);
+  const pathLinks = [...pathChild.document.querySelectorAll(".orca-path")] as HTMLElement[];
+  for (const link of pathLinks) link.click();
+  const titles = pathLinks.map(link => link.title), proposalOpens = openedPaths.filter(path => path.endsWith("/proposal.md"));
+  check("F91", "plain text absolute, home and relative paths, the four based proposals, and inline code become links to exact files", pathLinks.length === 8 &&
+    titles.includes("Open /Users/test/plain.md") && titles.includes("Open ~/home.md") && titles.includes("Open docs/local.ts") && titles.includes("Open docs/chat.md") &&
+    proposalOpens.length === 4 && new Set(proposalOpens).size === 4 && pathChild.document.body.textContent.includes("plain.md:12,") &&
+    !pathLinks.some(link => link.textContent === "ledger.md") && !pathLinks.some(link => link.closest("pre,a") || link.closest("input")), { titles, openedPaths, pathBatches });
+  pathPage.window.close();
+  parsedChat.window.close();
   actions.length = 0;
   const tabs = [...win.document.querySelectorAll(".tab")], buttons = tabs.map(t => t.querySelector("b + button"));
   check("F79", "tabs and plus lighten on hover with a pointer and short transition, including dim names",
@@ -437,6 +479,35 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
     followPage.body.includes(".tab:hover,#plus:hover{background:#343434;color:#f8f8f2}") &&
     followPage.body.includes(".tab.read:not(.me):hover span{opacity:1}"));
   check("F79", "each tab has a close button after its dot", buttons.length === chats.length && buttons.every(b => b?.textContent === "×"));
+  tabs[1].click();
+  check("F86", "a click without a drag still picks the chat", actions.length === 1 && actions[0].path === "follow/pick?cmux=me&to=busy" && actions[0].header === "pick", actions);
+  actions.length = 0;
+  const transfer: any = { effectAllowed: "", dropEffect: "", setData() {} };
+  const drag = (target: Element, type: string, clientX = 0) => {
+    const event = new win.Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(event, { dataTransfer: { value: transfer }, clientX: { value: clientX } });
+    target.dispatchEvent(event);
+  };
+  tabs[3].getBoundingClientRect = () => ({ left: 0, width: 100 } as DOMRect);
+  drag(tabs[1], "dragstart");
+  drag(tabs[3], "dragover", 75);
+  const marked = tabs[3].classList.contains("drop-after");
+  drag(tabs[3], "drop", 75);
+  drag(tabs[1], "dragend");
+  tabs[1].click();
+  const moved = new URL(actions[0]?.path ?? "", win.location.href);
+  const dragOrder = [...win.document.querySelectorAll(".tab")].map(t => t.querySelector("span")?.textContent).slice(0, 4).join();
+  check("F86", "dragging marks the target edge, moves immediately, sends the move, and does not pick", marked &&
+    dragOrder === "idle,waiting,unknown,busy" &&
+    actions.length === 1 && actions[0].header === "move" && moved.pathname.endsWith("/follow/move") && moved.searchParams.get("cmux") === "me" &&
+    moved.searchParams.get("workspace") === "workspace-busy" && moved.searchParams.get("target") === "workspace-unknown" && moved.searchParams.get("place") === "after", { marked, dragOrder, actions });
+  actions.length = 0;
+  drag(tabs[1], "dragstart");
+  drag(tabs[3], "dragover", 75);
+  drag(tabs[3], "drop", 75);
+  drag(tabs[1], "dragend");
+  check("F86", "a no-op drop sends nothing and the plus is not draggable", actions.length === 0 && !win.document.getElementById("plus")?.draggable);
+  await Bun.sleep(0);
   const onlyClose = (target: string) => actions.length === 1 && actions[0].path === "follow/close?cmux=me&to=" + target && actions[0].header === "close";
   buttons[0].click();
   buttons[0].dispatchEvent(new win.MouseEvent("dblclick", { bubbles: true }));
@@ -446,7 +517,7 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
   actions.length = 0;
   middle(3);
   check("F79", "middle click closes an unknown chat immediately", onlyClose("unknown"));
-  for (const [i, gesture] of [[1, () => buttons[1].click()], [2, () => middle(2)]] as const) {
+  for (const [i, gesture] of [[1, () => buttons[1].click()], [2, () => middle(2)], [4, () => buttons[4].click()]] as const) {
     actions.length = 0;
     gesture();
     const armed = !actions.length && buttons[i].textContent === "Close?";
@@ -466,14 +537,14 @@ check("F80", "no chats: no strip, and the words stay", (await barOf({})) === "" 
   const row = () => ids.tabs.children.map((t: any) => `${t.className}|${t.children[1].textContent}`);
   const c = (id: string, extra = {}) => ({ id, title: `chat ${id}`, agent: "claude", unread: false, ...extra });
   const min = Date.now() - 185e3;
-  await barOf({ status: "busy", chats: [c("a", { status: "busy" }), c("b", { status: "waiting" }), c("me", { status: "busy" }), c("d", { status: "idle", unread: true, since: min }), c("e", { status: "idle", since: min }), c("f", { agent: "codex" }), c("g", { status: "asked", unread: true }), c("h", { status: "asked" }), c("i", { unread: true, status: "<b>" }), c("j", { status: "shell" })], plus: true });
+  await barOf({ status: "busy", chats: [c("a", { status: "busy" }), c("b", { status: "waiting" }), c("me", { status: "busy" }), c("d", { status: "idle", unread: true, since: min }), c("e", { status: "idle", since: min }), c("f", { agent: "codex" }), c("g", { status: "asked", unread: true }), c("h", { status: "asked" }), c("i", { unread: true, status: "<b>" }), c("j", { status: "shell" }), c("k", tasks)], plus: true });
   const shown = row();
-  check("F79", "one tab per chat, the own one is marked, each state has its own mark, an unknown one none", JSON.stringify(shown) === JSON.stringify(["tab claude busy|chat a", "tab claude ask|chat b", "tab claude busy me|chat me", "tab claude new|chat d", "tab claude read|chat e", "tab codex |chat f", "tab claude ask|chat g", "tab claude |chat h", "tab claude |chat i", "tab claude busy|chat j"]), shown);
+  check("F79", "one tab per chat, the own one is marked, each state has its own mark, an unknown one none", JSON.stringify(shown) === JSON.stringify(["tab claude busy|chat a", "tab claude ask|chat b", "tab claude busy me|chat me", "tab claude new|chat d", "tab claude read|chat e", "tab codex |chat f", "tab claude ask|chat g", "tab claude |chat h", "tab claude |chat i", "tab claude background|chat j", "tab claude background|chat k"]), shown);
   check("F79", "the strip, the plus, and the words of the own chat", ids.bar.className === "tabs plus" && stateEl.textContent === "Working" && scrolled === ids.tabs.children[2]);
   const tips = ids.tabs.children.map((t: any) => t.title);
-  check("F79", "the tooltip has the name and the words", tips[0] === "chat a\nWorking" && tips[1] === "chat b\n? Waiting for your answer in the terminal" && tips[3] === "chat d\n\u2713 Done, your turn, 3 min ago, not read" && tips[4] === "chat e\n\u2713 Done, your turn, 3 min ago" && tips[5] === "chat f", tips);
+  check("F79", "the tooltip has the name and the words", tips[0] === "chat a\nWorking" && tips[1] === "chat b\n? Waiting for your answer in the terminal" && tips[3] === "chat d\n\u2713 Done, your turn, 3 min ago, not read" && tips[4] === "chat e\n\u2713 Done, your turn, 3 min ago" && tips[5] === "chat f" && tips[9] === "chat j\n" + shellWords && tips[10] === "chat k\n" + taskWords, tips);
   const css = followPage.body, dot = (k: string) => css.includes(`.tab.${k} `);
-  check("F79", "the marks differ by shape too: a dot that pulses, a question mark, a bold name with a dot, a dim name", /\.tab\.busy b\{background:#ffb86c;animation:beat/.test(css) && /\.tab\.ask b::before\{content:"\?"\}/.test(css) && /\.tab\.ask b\{[^}]*color:#ff79c6/.test(css) && /\.tab\.new b\{background:#50fa7b\}\.tab\.new span\{font-weight:700/.test(css) && /\.tab\.read[^{]* span\{opacity:/.test(css) && dot("claude") && dot("codex") && (css.match(/data:image\/svg\+xml/g) ?? []).length === 2);
+  check("F79", "the marks differ by shape too: a dot that pulses, a steady cyan dot, a question mark, a bold name with a dot, a dim name", /\.tab\.busy b\{background:#ffb86c;animation:beat/.test(css) && css.includes(".tab.background b{background:#8be9fd}") && css.includes(".tab:is(.busy,.background,.ask,.new) b{display:block}") && /\.tab\.ask b::before\{content:"\?"\}/.test(css) && /\.tab\.ask b\{[^}]*color:#ff79c6/.test(css) && /\.tab\.new b\{background:#50fa7b\}\.tab\.new span\{font-weight:700/.test(css) && /\.tab\.read[^{]* span\{opacity:/.test(css) && dot("claude") && dot("codex") && (css.match(/data:image\/svg\+xml/g) ?? []).length === 2);
   const [first, second] = ids.tabs.children;
   scrolled = null;
   await barOf({ chats: [c("b", { title: "<img src=x>" }), c("a"), c("me")], plus: false });
@@ -572,35 +643,49 @@ s = await state(surf.C1);
 const upper = await state(surf.C1.toUpperCase());
 check("F60", "the surface shows its session, the id in upper or lower case", s.session === SC1 && upper.session === SC1, { s, upper });
 {
-  const cwd = join(OUT, "work"), file = join(OUT, "root.md"), requestFile = join(STATE, "open.json");
-  mkdirSync(cwd);
-  mkdirSync(join(OUT, ".git"));
+  const project = join(OUT, "project"), cwd = join(project, "work"), file = join(project, "root.md"), requestFile = join(STATE, "open.json");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(join(project, ".git"));
   writeFileSync(file, "");
   writeFileSync(join(cwd, "local.ts"), "");
   writeFileSync(join(HOME, "home.md"), "");
   symlinkSync(import.meta.path, join(cwd, "outside.ts"));
+  symlinkSync(import.meta.path, join(HOME, "outside-home.ts"));
+  const archive = join(HOME, "archive-plan");
+  for (const folder of ["dashboard", "brain", "migration", "admin-agent"]) {
+    mkdirSync(join(archive, folder), { recursive: true });
+    writeFileSync(join(archive, folder, "proposal.md"), folder);
+    writeFileSync(join(archive, folder, "ledger.md"), folder);
+  }
   claudeState(PC1, SC1, { cwd });
   const good = ["local.ts", "root.md", "~/home.md", file];
-  const bad = ["../root.md", "outside.ts", import.meta.path, "./work", "missing.md"];
-  const endpoint = (action: string, path = good[0], terminal = surf.C1, session = SC1) => {
+  const bad = ["../root.md", "outside.ts", join(HOME, "outside-home.ts"), import.meta.path, "./", "missing.md"];
+  const endpoint = (action: string, value: any = good[0], terminal = surf.C1, session = SC1) => {
     const q = new URLSearchParams({ cmux: terminal, session });
-    q.set(action === "open" ? "path" : "paths", action === "open" ? path : JSON.stringify([...good, ...bad]));
+    q.set(action === "open" ? "path" : "paths", action === "open" ? value : JSON.stringify(value));
     return `/${token}/follow/${action}?${q}`;
   };
   for (const action of ["paths", "open"]) {
-    const h = { "x-orca-chat": action }, url = endpoint(action);
+    const h = { "x-orca-chat": action }, url = endpoint(action, action === "paths" ? [...good, ...bad] : good[0]);
     const denied = await Promise.all([get(url), get(url, { ...h, "sec-fetch-site": "cross-site" }), get(url, { ...h, origin: "https://foreign.test" }),
       get(url, { ...h, host: "foreign.test" }), get(url, h, "POST"), get(endpoint(action, good[0], surf.EMPTY), h), get(endpoint(action, good[0], surf.C1, SC2), h)]);
     check("F90", action + " rejects untrusted requests and missing or stale sessions", denied.every(r => [403,404].includes(r.status)) && !existsSync(requestFile), denied.map(r => r.status));
   }
-  const found = await get(endpoint("paths"), { "x-orca-chat": "paths" });
-  check("F90", "only regular files in the cwd or git root match", found.body === JSON.stringify(good), found.body);
+  const found = await get(endpoint("paths", [...good, ...bad]), { "x-orca-chat": "paths" });
+  check("F91", "relative files stay in project roots while absolute and home files may be elsewhere in home", found.body === JSON.stringify(good), found.body);
+  const based = ["dashboard", "brain", "migration", "admin-agent"].map(folder => ({ id: folder, path: `${folder}/proposal.md`, base: archive + "/" }));
+  based.push({ id: "bare", path: "ledger.md", base: archive } as any);
+  const basedResponse = await get(endpoint("paths", based), { "x-orca-chat": "paths" });
+  const basedFiles = JSON.parse(basedResponse.body);
+  check("F91", "the example's four relative proposals resolve under the named folder and a bare ambiguous name does not", basedFiles.length === 4 &&
+    basedFiles.every((answer: any) => answer.file === realpathSync(join(archive, answer.id, "proposal.md"))) && !basedFiles.some((answer: any) => answer.id === "bare"), basedFiles);
   const header = { "x-orca-chat": "open" };
   const refused = await Promise.all(bad.map(path => get(endpoint("open", path), header)));
-  check("F90", "open rechecks traversal, outside files, symlinks, directories and missing files", refused.every(r => r.status === 404) && !existsSync(requestFile));
-  const opened = await get(endpoint("open", "root.md"), header);
+  check("F91", "open rechecks traversal, outside files, escaping symlinks, directories and missing files", refused.every(r => r.status === 404) && !existsSync(requestFile));
+  const exact = basedFiles.find((answer: any) => answer.id === "dashboard").file;
+  const opened = await get(endpoint("open", exact), header);
   const saved = existsSync(requestFile) && JSON.parse(readFileSync(requestFile, "utf8"));
-  check("F90", "open writes the real file and terminal privately", opened.status === 204 && saved?.terminal === surf.C1 && saved.file === realpathSync(file) && saved.at > 0 && perm(requestFile) === "600", saved);
+  check("F91", "open writes the exact resolved file and terminal privately", opened.status === 204 && saved?.terminal === surf.C1 && saved.file === exact && saved.at > 0 && perm(requestFile) === "600", saved);
   claudeState(PC1, SC1);
 }
 const c3 = await open(`t-${SC1}`);
@@ -709,6 +794,26 @@ check("F82", "Codex with no turn in its rollout: no state", (s as any).status ==
   const close = existsSync(closeFile) && JSON.parse(readFileSync(closeFile, "utf8"));
   check("F81", "own and sibling closes are accepted and the file is private", selfClose.status === 204 && accepted.status === 204 &&
     close.workspace === target && close.terminal === surf.X && Math.abs(Date.now() - close.at) < 2000 && perm(closeFile) === "600");
+  const moveFile = join(STATE, "move.json"), moveHeader = { "x-orca-chat": "move" };
+  const projects = JSON.parse(readFileSync(CHATS, "utf8")).projects;
+  const sourceWorkspace = projects[0].chats[0].workspace, targetWorkspace = projects[0].chats[1].workspace, foreignWorkspace = projects[1].chats[0].workspace;
+  const movePath = (workspace: string, moveTarget: string, place: string, from = surf.C1) => `/${token}/follow/move?cmux=${from}&workspace=${workspace}&target=${moveTarget}&place=${place}`;
+  const rejectedMoves = await Promise.all([
+    get(movePath(sourceWorkspace, targetWorkspace, "before")),
+    get(movePath(sourceWorkspace, targetWorkspace, "before"), { ...moveHeader, "sec-fetch-site": "cross-site" }),
+    get(movePath(sourceWorkspace, foreignWorkspace, "before"), moveHeader),
+    get(movePath(sourceWorkspace, uuid(), "before"), moveHeader),
+    get(movePath(sourceWorkspace, sourceWorkspace, "before"), moveHeader),
+    get(movePath(sourceWorkspace, targetWorkspace, "sideways"), moveHeader),
+    get(movePath("not-a-uuid", targetWorkspace, "after"), moveHeader),
+  ]);
+  check("F86", "unsafe, cross-project, non-chat, self, bad-place and non-UUID moves are refused and write nothing",
+    rejectedMoves[0].status === 403 && rejectedMoves[1].status === 403 && rejectedMoves.slice(2).every(r => r.status === 404) && !existsSync(moveFile), rejectedMoves.map(r => r.status));
+  const movedChat = await get(movePath(sourceWorkspace.toUpperCase(), targetWorkspace.toUpperCase(), "after"), { ...moveHeader, "sec-fetch-site": "same-origin" });
+  const movePayload = existsSync(moveFile) && JSON.parse(readFileSync(moveFile, "utf8"));
+  check("F86", "a valid move writes the private request with normalized ids and side", movedChat.status === 204 &&
+    movePayload.workspace === sourceWorkspace && movePayload.target === targetWorkspace && movePayload.place === "after" &&
+    Math.abs(Date.now() - movePayload.at) < 2000 && perm(moveFile) === "600", [movedChat.status, movePayload]);
   const own = { "x-orca-chat": "pick" }, q = (to: string, from = surf.C1) => `/${token}/follow/pick?cmux=${from}&to=${to}`;
   const refused = await Promise.all([get(q(surf.X)), get(q(surf.X), { ...own, "sec-fetch-site": "cross-site" }), get(q(surf.X), { ...own, "sec-fetch-site": "same-site" }), get(q(surf.X), { "sec-fetch-site": "same-origin", "sec-fetch-dest": "image" }), get(q(surf.X), { ...own, origin: "https://evil.example" }), get(q(surf.X), { ...own, host: "evil.example" }), get(q(surf.X), own, "POST"), get(q(surf.X), {}, "OPTIONS")]);
   const missing = await Promise.all([get(q(surf.C2), own), get(q(uuid()), own), get(q("nope"), own), get(q(""), own), get(q(surf.X, uuid()), own), get(q("new", surf.C2), own), get(q("../x"), own), get(`/follow/pick?cmux=${surf.C1}&to=${surf.X}`, own), get(`/${"0".repeat(64)}/follow/pick?cmux=${surf.C1}&to=${surf.X}`, own)]);

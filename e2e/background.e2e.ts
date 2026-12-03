@@ -55,10 +55,12 @@ try {
   const mcp = 'MCP tool "brain-live/exec" is still running after 120s. It was moved to the background as task ktyap7ywa and keeps running; ...';
   const notice = (id: string, status: string) => '<task-notification>\n<task-id>' + id +
     '</task-id>\n<status>' + status + '</status>\n</task-notification>';
+  const states: Record<string, string> = { idle: "done", busy: "working", asked: "waiting", waiting: "waiting", shell: "background", background: "background" };
   async function expectState(expected: string, background?: object) {
     const state = await followSurface(surface);
     assert.equal(state.status, expected);
-    assert.equal(state.chats?.[0]?.state, expected === "idle" ? "done" : ["waiting", "asked"].includes(expected) ? "waiting" : "working");
+    assert.equal(state.chats?.[0]?.state, states[expected]);
+    if (state.chats?.[0]?.state === "background") assert.equal(state.chats[0].unread, false);
     assert.equal(state.chats?.[0]?.status, expected);
     assert.deepEqual(state.background, background);
     assert.deepEqual(state.chats?.[0]?.background, background);
@@ -103,7 +105,7 @@ try {
   launch(mcp);
   await expectState("background", { agents: 1, mcp: 1 });
   for (const value of ["busy", "waiting", "asked", "shell"]) {
-    status(value);
+    status(value, Date.now());
     await expectState(value);
   }
   for (const key of ["questions", "terminals"]) {
@@ -152,8 +154,8 @@ try {
   assert.equal(pending.status, "background");
   assert.equal(pending.chats?.[0]?.status, "background");
   assert.deepEqual(pending.chats?.[0]?.background, { agents: 1, mcp: 0 });
-  assert.equal(terminalStates(new Set([surface])).get(surface), "working");
-  pass("an unfinished scan preserves page and strip counts and keeps the working marker");
+  assert.equal(terminalStates(new Set([surface])).get(surface), "background");
+  pass("an unfinished scan preserves page and strip counts and keeps the background marker");
   append({ type: "user", message: { content: notice("abc123", "completed") } });
   await expectState("idle");
   pass("read large transcripts in bounded polls without rereading old bytes");
@@ -200,7 +202,7 @@ try {
     const state = await expectState("idle");
     assert.equal(state.since, at);
     assert.equal(state.chats?.[0]?.since, at);
-    assert.equal((state.chats?.[0] as any).unread, true);
+    assert.equal(state.chats?.[0]?.unread, true);
   }
   await expectDone(now - 10_000);
   pass("a new turn end sets the done time and the unread dot");

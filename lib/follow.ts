@@ -2,7 +2,7 @@
 import { closeSync, fstatSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, relative } from "node:path";
-import { AGENTS, CHATS_FILE, CLOSE_FILE, OPEN_FILE, MENUS_FILE, CLAUDE_DIR, CODEX_DIR, PICK_FILE, RENAME_FILE, validTitle, Refusal, SESSION_ID, UUID, claudeLive, pidStart, processSurface, ps, readStore, sh, writePrivate, writeStore, type Agent, type Project } from "./common";
+import { AGENTS, STATE_DIR, CHATS_FILE, CLOSE_FILE, OPEN_FILE, MENUS_FILE, CLAUDE_DIR, CODEX_DIR, PICK_FILE, RENAME_FILE, MOVE_FILE, validTitle, Refusal, SESSION_ID, UUID, claudeLive, nudgeHelper, pidStart, processSurface, ps, readStore, sh, writePrivate, writeStore, type Agent, type Project } from "./common";
 
 interface Claim { leaf: string; agent: Agent; sessionId: string; pid: number; start: string; cwd: string; path?: string; status?: string; since?: number }
 
@@ -158,7 +158,7 @@ function bind(c: Claim, tabId: string, transcriptPath: string) {
 }
 
 type Activity = { state?: ChatState; pending?: true; status?: string; since?: number; background?: { agents: number; mcp: number } };
-interface State extends Activity { menu?: true; session: string | null; title: string; message: string | null; chats?: Activity[]; plus?: boolean }
+interface State extends Activity { menu?: true; session: string | null; title: string; message: string | null; chats?: (Activity & { unread: boolean })[]; plus?: boolean }
 const none = (message: string | null, title = ""): State => ({ session: null, title, message });
 
 let menuCache: { modified: number; pid: number; terminals: Set<string>; questions: Set<string> } | undefined;
@@ -188,7 +188,9 @@ export async function followSurface(surface: string): Promise<State> {
   const prompt = terminalPrompt(surface);
   if (prompt === "menu") state.menu = true;
   else if (prompt && state.session) state.status = "waiting";
-  return { ...state, ...strip(surface, state, budget) };
+  // A test switch: with this file, hidden pages load nothing until they are shown.
+  const preload = existsSync(join(STATE_DIR, "no-preload")) ? { preload: false } : {};
+  return { ...state, ...strip(surface, state, budget), ...preload };
 }
 
 // The project of this terminal. Not known when the helper that writes it (lib/tabs.ts) is gone.
@@ -214,7 +216,7 @@ function strip(surface: string, state: State, budget: { bytes: number }) {
     const activity = chatActivity(c.terminal, raw);
     // Claude Code tells cmux "waiting for your input" only after 60 s, so a turn that just
     // ended counts as unread until that notice takes over.
-    const fresh = activity?.status === "idle" && Number(activity.since) > Date.now() - FRESH_DONE;
+    const fresh = activity?.state === "done" && Number(activity.since) > Date.now() - FRESH_DONE;
     return { id: c.terminal, workspace: c.workspace, title: c.title, agent: live?.agent ?? c.agent, ...activity, unread: c.unread || fresh };
   });
   return { chats, plus: Boolean(p.folder) };
@@ -227,17 +229,28 @@ export function pickChat(from: string, to: string): boolean {
     if (!p || !(to === "new" ? p.folder : p.chats.some((c) => c.terminal === to))) return false;
   } else if (!UUID.test(from)) return false;
   writePrivate(PICK_FILE, JSON.stringify({ from, to, at: Date.now() }));
+  nudgeHelper();
   return true;
 }
 export function closeChat(from: string, to: string): boolean {
   const chat = project(from)?.chats.find(c => c.terminal === to);
   if (!chat) return false;
   writePrivate(CLOSE_FILE, JSON.stringify({ workspace: chat.workspace, terminal: to, at: Date.now() }));
+  nudgeHelper();
   return true;
 }
 export function renameChat(from: string, workspace: string, title: string | null): boolean {
   if (!validTitle(title) || !project(from)?.chats.some(c => c.workspace === workspace)) return false;
   writePrivate(RENAME_FILE, JSON.stringify({ workspace, title, at: Date.now() }));
+  nudgeHelper();
+  return true;
+}
+export function moveChat(from: string, workspace: string, target: string, place: string | null): boolean {
+  const chats = project(from)?.chats;
+  if (!chats || !UUID.test(workspace) || !UUID.test(target) || workspace === target || !["before", "after"].includes(place ?? "") ||
+      !chats.some(c => c.workspace === workspace) || !chats.some(c => c.workspace === target)) return false;
+  writePrivate(MOVE_FILE, JSON.stringify({ workspace, target, place, at: Date.now() }));
+  nudgeHelper();
   return true;
 }
 const rootsByCwd = new Map<string, string[]>();
@@ -262,24 +275,46 @@ export function projectFiles(terminal: string, session: string | null, paths: un
   if (!UUID.test(terminal) || !session || !Array.isArray(paths) || paths.length > 50) return;
   const c = active(claims(new Set([terminal])));
   if (!c || c.sessionId !== session || !c.cwd || !isAbsolute(c.cwd) || !(c.path || claudePath(session))) return;
-  const roots = projectRoots(c.cwd), found: string[] = [];
-  for (const path of paths) {
-    if (typeof path !== "string" || !path || path.length > 300 || /\s/.test(path) ||
-        !(path.includes("/") || /\.\w+$/.test(path)) || path.split("/").includes("..")) continue;
-    const name = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
-    for (const root of roots) {
-      let file: string;
-      try {
-        file = realpathSync(resolve(root, name));
-        if (!roots.some(r => {
-          const inside = relative(r, file);
-          return inside !== ".." && !inside.startsWith("../");
-        }) || !statSync(file).isFile()) continue;
-      } catch { continue; }
-      if (open) writePrivate(OPEN_FILE, JSON.stringify({ terminal, file, at: Date.now() }));
-      found.push(path);
-      break;
+  const roots = projectRoots(c.cwd), home = realpathSync(homedir()), found: (string | { id: string; file: string })[] = [];
+  const inside = (root: string, file: string) => {
+    const part = relative(root, file);
+    return part !== ".." && !part.startsWith("../");
+  };
+  const clean = (path: unknown) => typeof path === "string" && path.length > 0 && path.length <= 300 &&
+    !/\s/.test(path) && (path.includes("/") || /\.\w+$/.test(path)) && !path.split("/").includes("..");
+  const absolute = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+  for (const asked of paths) {
+    const object = asked && typeof asked === "object" && !Array.isArray(asked) ? asked as { id?: unknown; path?: unknown; base?: unknown } : undefined;
+    const path = object?.path ?? asked, id = object?.id, base = object?.base;
+    if (!clean(path) || object && (typeof id !== "string" || !id || id.length > 80 || base !== undefined && !clean(base))) continue;
+    const name = path as string;
+    let files: string[] = [];
+    try {
+      if (typeof base === "string") {
+        if (!(isAbsolute(base) || base.startsWith("~/")) || isAbsolute(name) || name.startsWith("~/")) continue;
+        const folder = realpathSync(absolute(base));
+        if (!statSync(folder).isDirectory() || ![...roots, home].some(root => inside(root, folder))) continue;
+        const file = realpathSync(resolve(folder, name));
+        if (inside(folder, file) && statSync(file).isFile()) files = [file];
+      } else if (isAbsolute(name) || name.startsWith("~/")) {
+        const file = realpathSync(absolute(name));
+        if ([...roots, home].some(root => inside(root, file)) && statSync(file).isFile()) files = [file];
+      } else {
+        files = roots.map(root => {
+          try {
+            const file = realpathSync(resolve(root, name));
+            return inside(root, file) && statSync(file).isFile() ? file : "";
+          } catch { return ""; }
+        }).filter(Boolean);
+      }
+    } catch { continue; }
+    const file = [...new Set(files)][0];
+    if (!file) continue;
+    if (open) {
+      writePrivate(OPEN_FILE, JSON.stringify({ terminal, file, at: Date.now() }));
+      nudgeHelper();
     }
+    found.push(object ? { id: id as string, file } : name);
   }
   return found;
 }
@@ -315,10 +350,11 @@ export function claudeTerminals(terminals: Set<string>) {
   return leaves;
 }
 
-export type ChatState = "working" | "waiting" | "done";
+export type ChatState = "working" | "waiting" | "background" | "done";
 
 function chatState(status?: string): ChatState | undefined {
-  if (status === "busy" || status === "background" || status === "shell") return "working";
+  if (status === "busy") return "working";
+  if (status === "background" || status === "shell") return "background";
   if (status === "waiting" || status === "asked") return "waiting";
   if (status === "idle") return "done";
 }
@@ -612,9 +648,10 @@ export const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Cha
 iframe{position:fixed;inset:var(--bar) 0 var(--foot);width:100%;height:calc(100% - var(--bar) - var(--foot));border:0;visibility:hidden;color-scheme:light;background:var(--page)}iframe.on{visibility:visible}#note{padding:calc(32px + var(--bar)) 32px 32px}
 #bar{position:fixed;inset:0 0 auto;height:var(--bar);box-sizing:border-box;overflow:hidden;display:flex;align-items:stretch;background:#292929;font-size:13px;cursor:default;-webkit-user-select:none}#bar.tabs{border-bottom:1px solid #6272a4}
 #tabs{display:flex;min-width:0;overflow-x:auto;scrollbar-width:none}#tabs::-webkit-scrollbar{display:none}
-.tab{display:flex;align-items:center;gap:7px;flex:0 1 auto;min-width:110px;max-width:340px;box-sizing:border-box;padding:0 12px;border-right:1px solid #1d1d1d}.tab,#plus{cursor:pointer;transition:background-color 120ms,color 120ms}.tab:hover,#plus:hover{background:#343434;color:#f8f8f2}.tab.me{background:var(--page);color:#f8f8f2;box-shadow:inset 0 2px #6272a4}
+.tab{position:relative;display:flex;align-items:center;gap:7px;flex:0 1 auto;min-width:110px;max-width:340px;box-sizing:border-box;padding:0 12px;border-right:1px solid #1d1d1d}.tab,#plus{cursor:pointer;transition:background-color 120ms,color 120ms}.tab:hover,#plus:hover{background:#343434;color:#f8f8f2}.tab.me{background:var(--page);color:#f8f8f2;box-shadow:inset 0 2px #6272a4}
+.tab.drop-before::before,.tab.drop-after::after{content:"";position:absolute;z-index:2;inset:3px auto 3px;width:2px;background:#8be9fd}.tab.drop-before::before{left:0}.tab.drop-after::after{right:0}
 .tab i{flex:none;width:14px;height:14px}.tab.claude i{background:${CLAUDE}}.tab.codex i{background:${CODEX}}.tab span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.tab b{flex:none;display:none;width:8px;height:8px;border-radius:50%}.tab:is(.busy,.ask,.new) b{display:block}.tab.busy b{background:#ffb86c;animation:beat 1.2s infinite}.tab.new b{background:#50fa7b}.tab.new span{font-weight:700;color:#f8f8f2}.tab.read:not(.me) span{opacity:.6}
+.tab b{flex:none;display:none;width:8px;height:8px;border-radius:50%}.tab:is(.busy,.background,.ask,.new) b{display:block}.tab.busy b{background:#ffb86c;animation:beat 1.2s infinite}.tab.background b{background:#8be9fd}.tab.new b{background:#50fa7b}.tab.new span{font-weight:700;color:#f8f8f2}.tab.read:not(.me) span{opacity:.6}
 .tab.read:not(.me):hover span{opacity:1}.tab span{transition:opacity 120ms}
 .tab button{flex:none;margin-left:auto;padding:1px 4px;border:0;border-radius:3px;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:0;pointer-events:none}
 .tab:hover button,.tab button:focus-visible,.tab button.confirm{opacity:1;pointer-events:auto}.tab button.confirm{background:#982f39;color:white}
@@ -623,7 +660,7 @@ iframe{position:fixed;inset:var(--bar) 0 var(--foot);width:100%;height:calc(100%
 .tab input{min-width:0;width:100%;font:inherit;color:inherit;background:#212121;border:1px solid #6272a4}
 #plus{flex:none;display:none;align-items:center;padding:0 12px;font-size:17px}#bar.plus #plus{display:flex}
 #state{position:fixed;inset:auto 0 0;height:var(--foot);line-height:28px;padding:0 16px;background:var(--page);font-size:13px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-#state.busy{color:#ffb86c}#state.done{color:#50fa7b}#state.ask{color:#ff79c6}#state.busy::before{content:"\\25CF  ";animation:beat 1.2s infinite}@keyframes beat{50%{opacity:.15}}
+#state.busy{color:#ffb86c}#state.background{color:#8be9fd}#state.done{color:#50fa7b}#state.ask{color:#ff79c6}#state.busy::before{content:"\\25CF  ";animation:beat 1.2s infinite}@keyframes beat{50%{opacity:.15}}
 </style></head><body><div id="bar"><div id="tabs"></div><div id="plus" title="New Claude chat">+</div></div><div id="note"></div><div id="state"></div><button id="rename" hidden>Rename</button><script>
 const frames = new Map(), loaded = new WeakSet(), note = document.getElementById("note");
 let busy = false, timer, shown = null, wanted = null, misses = 0;
@@ -669,14 +706,16 @@ const chatState = ${chatState.toString()};
 function words(s) {
   const state = s.state || chatState(s.status);
   if (s.menu) return ["ask", "? A menu is open in the terminal below"];
-  if (s.status === "background") {
+  if (state === "background") {
+    const prefix = "Your turn. Still running in the background: ";
+    if (s.status === "shell") return ["background", prefix + "a shell command"];
     const { agents, mcp } = s.background;
     const counts = [agents && agents + (agents === 1 ? " agent" : " agents"), mcp && mcp + (mcp === 1 ? " MCP task" : " MCP tasks")];
-    return ["busy", "Working in the background: " + counts.filter(Boolean).join(", ")];
+    return ["background", prefix + counts.filter(Boolean).join(", ")];
   }
   const min = Math.floor((Date.now() - s.since) / 60000);
   const ago = min >= 0 ? (min < 1 ? ", just now" : min < 60 ? ", " + min + " min ago" : ", " + Math.floor(min / 60) + " h ago") : "";
-  return state === "working" && s.status !== "shell" ? ["busy", "Working"] : state === "done" ? ["done", "\u2713 Done, your turn" + ago] : s.status === "shell" ? ["busy", "Working in the background: a shell command"]
+  return state === "working" ? ["busy", "Working"] : state === "done" ? ["done", "\u2713 Done, your turn" + ago]
     : state === "waiting" && (s.status !== "asked" || s.unread) ? ["ask", "? Waiting for your answer in the terminal"] : ["", ""];
 }
 function state(s) {
@@ -690,7 +729,24 @@ const tabs = new Map();
 let chats = [], plus = false, drawn = "", order = "", started = 0;
 function pick(to) { fetch("follow/pick" + location.search + "&to=" + to, { headers: { "x-orca-chat": "pick" } }).catch(() => {}); }
 const menu = document.getElementById("rename"), pending = new Map();
-let editing, clickTimer;
+let editing, clickTimer, dragging, skipClick = false;
+function clearDrop() { for (const t of tabs.values()) t.classList.remove("drop-before", "drop-after"); }
+function dropPlace(e, t) {
+  const box = t.getBoundingClientRect();
+  return e.clientX < box.left + box.width / 2 ? "before" : "after";
+}
+function move(t, target, place) {
+  if (!dragging || dragging === target) return;
+  const row = target.parentElement, items = [...row.children], from = items.indexOf(dragging), to = items.indexOf(target);
+  if ((place === "before" && from === to - 1) || (place === "after" && from === to + 1)) return;
+  row.insertBefore(dragging, place === "before" ? target : target.nextSibling);
+  drawn = ""; // The next server refresh remains authoritative.
+  const query = new URLSearchParams(location.search);
+  query.set("workspace", dragging.dataset.workspace);
+  query.set("target", target.dataset.workspace);
+  query.set("place", place);
+  fetch("follow/move?" + query, { headers: { "x-orca-chat": "move" } }).catch(() => {});
+}
 function edit(t, id) {
   const chat = chats.find(c => c.id === id);
   if (!chat || editing === t) return;
@@ -761,7 +817,7 @@ function strip() {
         clearTimeout(clickTimer);
         clearTimeout(resetTimer);
         const now = Date.now();
-        if (t.matches(".busy,.ask") && now >= until) {
+        if (t.matches(".busy,.background,.ask") && now >= until) {
           until = now + 3000;
           close.className = "confirm";
           close.textContent = "Close?";
@@ -776,6 +832,7 @@ function strip() {
       t.onauxclick = e => { if (e.button === 1) requestClose(e); };
       t.append(document.createElement("i"), document.createElement("span"), document.createElement("b"), close);
       t.onclick = () => {
+        if (skipClick) { skipClick = false; return; }
         if (editing === t) return;
         if (c.id !== me) return pick(c.id);
         clearTimeout(clickTimer);
@@ -791,11 +848,40 @@ function strip() {
         menu.onclick = () => { menu.hidden = true; edit(t, c.id); };
         menu.focus();
       };
+      t.draggable = true;
+      t.ondragstart = e => {
+        if (editing === t) { e.preventDefault(); return; }
+        dragging = t;
+        skipClick = true;
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", c.workspace);
+      };
+      t.ondragover = e => {
+        if (!dragging || dragging === t) return;
+        e.preventDefault();
+        clearDrop();
+        t.classList.add("drop-" + dropPlace(e, t));
+        e.dataTransfer.dropEffect = "move";
+      };
+      t.ondragleave = e => { if (!t.contains(e.relatedTarget)) t.classList.remove("drop-before", "drop-after"); };
+      t.ondrop = e => {
+        if (!dragging) return;
+        e.preventDefault();
+        const place = dropPlace(e, t), dragged = dragging;
+        clearDrop();
+        move(dragged, t, place);
+      };
+      t.ondragend = () => {
+        clearDrop();
+        dragging = null;
+        setTimeout(() => { skipClick = false; }, 0);
+      };
       tabs.set(c.id, t);
     }
     const [kind, text] = words(c);
     t.className = "tab " + (c.agent || "") + " " + (kind !== "done" ? kind : c.unread ? "new" : "read") + (c.id === me ? " me" : "");
     const title = pending.get(c.id)?.title ?? c.title;
+    t.dataset.workspace = c.workspace;
     t.children[1].textContent = title;
     t.title = title + (text ? "\\n" + text + (kind === "done" && c.unread ? ", not read" : "") : "");
     if (row.children[i] !== t) row.insertBefore(t, row.children[i] || null);
@@ -827,6 +913,7 @@ async function poll() {
     const res = await fetch("follow/state" + location.search, { cache: "no-store", signal: AbortSignal.timeout(5000) });
     s = res.ok ? await res.json() : { message: "The chat server refused the request. Run cmux-chat-open in a terminal." };
   } catch { s = { message: "The chat server does not answer. Run cmux-chat-open in a terminal." }; }
+  if (s.preload === false && document.visibilityState !== "visible") { busy = false; return; }
   // One bad read is not the end of a session: the chat stays for 5 polls.
   misses = s.session || !wanted ? 0 : misses + 1;
   if (s.session || (s.message && (!wanted || misses > 4)) || !shown) show(s.session, s.session ? "" : s.message || "Open a terminal tab.");
@@ -864,7 +951,8 @@ window.addEventListener('message', async e => {
       const res = await fetch('follow/' + action + '?' + query, {headers: {'x-orca-chat': action}});
       if (check && res.ok) {
         const paths = await res.json();
-        if (frames.get(session) === frame) e.source.postMessage({type:'orca-chat-paths-ok', paths}, location.origin);
+        const asked = e.data.paths.map(path => path && typeof path === 'object' ? path.id : undefined).filter(id => typeof id === 'string');
+        if (frames.get(session) === frame) e.source.postMessage({type:'orca-chat-paths-ok', paths, asked}, location.origin);
       }
     } catch {}
     return;

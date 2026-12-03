@@ -7,14 +7,17 @@
 // page shows as a strip (lib/follow.ts), and it opens the chat that was picked there.
 import { config } from "./config";
 import { spawn } from "node:child_process";
-import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, readSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { CHATS_FILE, CLOSE_FILE, OPEN_FILE, CODEX_DIR, MENUS_FILE, DATA_DIR, PICK_FILE, RENAME_FILE, validTitle, STATE_DIR, UUID, ensureStateDir, readStore, Refusal, refuse, run, writePrivate, type Chat, type Project } from "./common";
+import { CHATS_FILE, CLOSE_FILE, OPEN_FILE, CODEX_DIR, MENUS_FILE, DATA_DIR, PICK_FILE, RENAME_FILE, MOVE_FILE, TABS_PID_FILE, validTitle, STATE_DIR, UUID, ensureStateDir, pidStart, readStore, Refusal, refuse, run, writePrivate, type Chat, type Project } from "./common";
 import { terminalStates, type ChatState, claudeTerminals, waitingQuestions } from "./follow";
 
 // The second form is the one-time link, until the page has followed it.
 const PAGE = new RegExp(`^http://127\\.0\\.0\\.1:${Number(process.env.ORCA_CHAT_PORT || 47739)}/(?:[0-9a-f]{64}/follow|cmux-open)\\?cmux=([0-9a-f-]{36})(?:&until=\\d+&sig=[0-9a-f]{64})?$`, "i");
 const SWEEP = 5_000; // names, terminals that are gone, and whether cmux is there
+const WATCHDOG = Number(process.env.ORCA_CHAT_WATCHDOG_MS || 15_000);
 
 export type Rpc = (method: string, params: object) => Promise<any>;
 export interface Tab { id: string; workspace: string; window: string; visible: boolean; pane: string; sibling?: string; index: number; type: string; title: string; selected: boolean; focused: boolean; name: string; url: boolean; chat?: string }
@@ -60,15 +63,23 @@ export async function readProjects(rpc: Rpc, all: Tab[]): Promise<Project[]> {
   return groups.map((g: any) => ({ id: low(g.id), folder: folderOf(g), chats: g.member_workspace_ids.flatMap((id: string) => chatOf(all.filter((t) => t.workspace === low(id)), unread)) })).filter((p: Project) => p.chats.length);
 }
 
+const MARK_REFRESH = 180_000;
 function markedDescription(text: string, state: ChatState | null | undefined): string {
   const marker = /^orca: (working|waiting|done|background)(?: (\d{4}-\d\d-\d\dT\d\d:\d\dZ))?$/;
   const parts = text ? text.split(" | ") : [];
   const rest = parts.filter(part => !marker.test(part));
   const match = parts.find(part => marker.test(part))?.match(marker);
-  const next = state === undefined ? (match?.[1] === "background" ? "working" : match?.[1]) : state;
+  // Without a fresh reading, let a background marker expire on its original stamp.
+  if (state === undefined && match?.[1] === "background") {
+    return (match[2] ? [match[0], ...rest] : rest).join(" | ");
+  }
+  const next = state === undefined ? match?.[1] : state;
   if (next) {
     const age = Date.now() - Date.parse(match?.[2] ?? "");
-    if (match?.[1] === next && parts[0] === match[0] && rest.length === parts.length - 1 && age >= 0 && age < 115_000) return text;
+    // The stamp is cut to the minute, so it looks up to 60 s older than it is. A refresh
+    // after 3 minutes keeps it under the 5 minutes the sidebar trusts, without a write
+    // every minute.
+    if (match?.[1] === next && parts[0] === match[0] && rest.length === parts.length - 1 && age >= 0 && age < MARK_REFRESH) return text;
     const stamp = new Date().toISOString().slice(0, 16) + "Z";
     return ["orca: " + next + " " + stamp, ...rest].join(" | ");
   }
@@ -125,7 +136,78 @@ function shortTitle(name: unknown) {
   return words.join(" ");
 }
 
-// Stop the child if cmux takes too long.
+const socketPath = () => process.env.CMUX_SOCKET_PATH || process.env.CMUX_SOCKET || join(homedir(), ".local/state/cmux/cmux.sock");
+const socketPassword = () => {
+  const env = process.env.CMUX_SOCKET_PASSWORD?.replace(/^[\r\n]+|[\r\n]+$/g, "");
+  if (env) return env;
+  try { return readFileSync(join(homedir(), ".local/state/cmux/socket-control-password"), "utf8").replace(/[\r\n]+$/, "") || undefined; }
+  catch { return; }
+};
+
+// cmux rpc uses one newline-framed v2 request and response on its Unix socket.
+export async function socketRpc(method: string, params: object, path = socketPath(), password = socketPassword()): Promise<any> {
+  if (!existsSync(path)) return refuse(`Socket not found at ${path}`);
+  const owner = process.geteuid?.();
+  let info: ReturnType<typeof lstatSync>;
+  try { info = lstatSync(path); } catch { return refuse(`Socket not found at ${path}`); }
+  if (info.isSymbolicLink()) {
+    if (owner !== undefined && info.uid !== owner) return refuse(`Socket link at ${path} is not owned by the current user`);
+    info = statSync(path);
+  }
+  if (!info.isSocket()) return refuse(`Path exists at ${path} but is not a Unix socket`);
+  if (owner !== undefined && info.uid !== owner) return refuse(`Socket at ${path} is not owned by the current user`);
+  const started = Date.now(), id = crypto.randomUUID();
+  const request: any = { id, method, params };
+  const rule = process.env.CMUX_AUTOMATION_RULE_ID;
+  if (rule) {
+    const raw = process.env.CMUX_AUTOMATION_CHAIN || rule;
+    let chain: string[], parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {}
+    chain = Array.isArray(parsed) ? parsed : raw.split(",");
+    request.automation_origin = { rule_id: rule, chain: chain.filter(Boolean).length ? chain.filter(Boolean) : [rule] };
+  }
+  const capability = process.env.CMUX_SOCKET_CAPABILITY;
+  const frame = (line: string) => `${capability && !/\s/.test(capability) ? `_cmux_capability_v1 ${capability} ` : ""}${line}\n`;
+  return new Promise((resolve, reject) => {
+    let done = false, authenticated = !password, buffer = "";
+    const socket = createConnection(path);
+    const finish = (error?: unknown, value?: any) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      error ? reject(error instanceof Refusal ? error : new Refusal(String((error as any)?.message ?? error).split("\n")[0])) : resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Refusal(`${method} timed out after ${Date.now() - started} ms`)), 5_000);
+    socket.once("connect", () => socket.write(password ? frame(`auth ${password}`) : frame(JSON.stringify(request))));
+    socket.on("data", data => {
+      buffer += data.toString();
+      for (let newline; (newline = buffer.indexOf("\n")) >= 0;) {
+        const line = buffer.slice(0, newline).replace(/\r$/, "");
+        buffer = buffer.slice(newline + 1);
+        if (!authenticated) {
+          if (line.startsWith("ERROR:") && !line.includes("Unknown command 'auth'")) return finish(new Refusal(line));
+          authenticated = true;
+          socket.write(frame(JSON.stringify(request)));
+          continue;
+        }
+        try {
+          const response = JSON.parse(line);
+          if (response.id !== id) return finish(new Refusal("Mismatched v2 response id"));
+          if (response.ok === true) return finish(undefined, response.result ?? {});
+          const code = String(response.error?.code ?? "error"), message = String(response.error?.message ?? "v2 request failed");
+          const first = message.includes("\n") ? `${code}:` : code === "vm_error" ? message : `${code}: ${message}`;
+          return finish(new Refusal(first.split("\n")[0]));
+        } catch (error) { return finish(error); }
+      }
+    });
+    socket.once("error", finish);
+    socket.once("close", () => finish(new Refusal("Socket closed before complete reply")));
+  });
+}
+
+// Stop the child if cmux takes too long. The CLI stays as a fallback for tests and
+// for a machine whose socket path is unavailable during a cmux upgrade.
 export function connect() {
   const cli = process.env.CMUX_BUNDLED_CLI_PATH || Bun.which("cmux") || refuse("the cmux CLI is not on PATH");
   async function cmux(args: string[], input = ""): Promise<string> {
@@ -152,7 +234,9 @@ export function connect() {
       return code === 0 ? out : refuse(err.trim().split("\n")[0] || "cmux does not answer");
     } finally { clearTimeout(timer!); }
   }
-  const rpc: Rpc = async (method, params) => JSON.parse(await cmux(["rpc", method, "-"], JSON.stringify(params)));
+  const rpc: Rpc = process.env.ORCA_CHAT_RPC === "cli" || !existsSync(socketPath())
+    ? async (method, params) => JSON.parse(await cmux(["rpc", method, "-"], JSON.stringify(params)))
+    : socketRpc;
   return { cli, cmux, rpc };
 }
 
@@ -277,6 +361,11 @@ export function startTabs() {
 if (import.meta.main) run(async () => {
   if (process.argv[2] === "start") return startTabs();
   process.umask(0o077);
+  ensureStateDir();
+  let earlyRequestSignal = false;
+  let handleRequestSignal = () => { earlyRequestSignal = true; };
+  process.on("SIGUSR1", () => handleRequestSignal());
+  writePrivate(TABS_PID_FILE, JSON.stringify({ pid: process.pid, pidStart: pidStart(process.pid) }));
   const { cli, cmux, rpc } = connect();
   let last = "";
   const log = (text: string) => {
@@ -529,11 +618,11 @@ if (import.meta.main) run(async () => {
 
   // A pick in the strip. The click gave the focus to the page, and typing must go to the
   // terminal when the user comes back, so that pane gets it first.
-  async function open({ from, to }: { from: string; to: string }, mutate: Rpc) {
+  async function open({ from, to, at: requested }: { from: string; to: string; at: number }, mutate: Rpc) {
     if (to === from) {
       const pair = pairFor(await read(), from);
       if (!pair) return "skipped: no paired terminal";
-      await selectTab(mutate, pair.term);
+      if (!pair.term.selected) await selectTab(mutate, pair.term);
       return "focus";
     }
     const resolve = (all: Tab[], projects: Project[]) => {
@@ -550,57 +639,81 @@ if (import.meta.main) run(async () => {
     }
     const { project, source, target } = pick;
     if (!project || !source || !(target || (to === "new" && project.folder))) return "skipped: no matching project chat";
-    await selectTab(mutate, source);
-    if (target) await selectTab(mutate, target);
+    // A target tab must be ready before its workspace is visible. The source can be
+    // tidied after the switch because moving a surface does not select its workspace.
+    if (target && !target.selected) await selectTab(mutate, target);
     const workspace_id = target?.workspace ?? (await mutate("workspace.create", { title: NEW_CHAT, title_source: "auto", cwd: project.folder, layout: command().workspace.layout, group_id: project.id, group_placement: "end", focus: false })).workspace_id;
     await mutate("workspace.select", { workspace_id });
-    return "selected";
+    const shown = Date.now() - requested;
+    if (!source.selected) await selectTab(mutate, source);
+    return { how: "selected", shown };
   }
   let openAt = Date.now(), fileOpen: { terminal: string; file: string } | undefined;
-  setInterval(() => {
+  const readOpen = () => {
     let request;
     try { request = JSON.parse(readFileSync(OPEN_FILE, "utf8")); } catch { return; }
     if (!request || !(request.at > openAt) || !UUID.test(request.terminal) || typeof request.file !== "string" || !isAbsolute(request.file)) return;
     openAt = request.at;
     fileOpen = request;
     work();
-  }, 100);
+  };
 
   let closeAt = Date.now(), tabClose: { workspace: string; terminal: string } | undefined;
-  setInterval(() => {
+  const readClose = () => {
     let request;
     try { request = JSON.parse(readFileSync(CLOSE_FILE, "utf8")); } catch { return; }
     if (!request || !(request.at > closeAt) || !UUID.test(request.workspace) || !UUID.test(request.terminal)) return;
     closeAt = request.at;
     tabClose = request;
     work();
-  }, 100);
+  };
 
-  let asked = Date.now(), wish: { from: string; to: string; at: number } | undefined;
-  setInterval(() => {
+  let asked = Date.now(), wish: { from: string; to: string; at: number; seen?: number } | undefined;
+  const readPick = () => {
     let now: typeof wish;
     try { now = JSON.parse(readFileSync(PICK_FILE, "utf8")); } catch { return; }
     if (!now || !(now.at > asked)) return;
-    (asked = now.at), (wish = now);
+    (asked = now.at), (wish = { ...now, seen: Date.now() });
     work();
-  }, 100);
+  };
 
   let renameAt = Date.now(), rename: { workspace: string; title: string } | undefined;
-  setInterval(() => {
+  const readRename = () => {
     let request;
     try { request = JSON.parse(readFileSync(RENAME_FILE, "utf8")); } catch { return; }
     if (!request || !(request.at > renameAt) || !UUID.test(request.workspace) || !validTitle(request.title)) return;
     renameAt = request.at;
     rename = request;
     work();
-  }, 100);
+  };
+
+  let moveAt = Date.now(), move: { workspace: string; target: string; place: "before" | "after" } | undefined;
+  const readMove = () => {
+    let request;
+    try { request = JSON.parse(readFileSync(MOVE_FILE, "utf8")); } catch { return; }
+    if (!request || !(request.at > moveAt) || !UUID.test(request.workspace) || !UUID.test(request.target) || request.workspace === request.target || !["before", "after"].includes(request.place)) return;
+    moveAt = request.at;
+    move = request;
+    work();
+  };
+  const requests = new Map([
+    [OPEN_FILE, readOpen], [CLOSE_FILE, readClose], [PICK_FILE, readPick], [RENAME_FILE, readRename], [MOVE_FILE, readMove],
+  ]);
+  const readRequests = () => {
+    for (const readRequest of requests.values()) readRequest();
+  };
+  handleRequestSignal = readRequests;
+  if (earlyRequestSignal) readRequests();
+  // Signals handle normal requests immediately. Polling remains as a fallback if a
+  // signal is lost or the PID record could not be read safely.
+  for (const readRequest of requests.values()) setInterval(readRequest, 500);
 
   // Handle strip actions before the next sweep.
   let busy = false, due = true, stale = false, fails = 0, silentSince = 0;
   // A step that never ends would keep every later pick waiting, so a watchdog frees the loop.
   let round = 0, step = "", stepAt = 0;
   setInterval(() => {
-    if (!busy || Date.now() - stepAt < 15_000) return;
+    if (!busy || Date.now() - stepAt < WATCHDOG) return;
     log(`stuck for ${Math.round((Date.now() - stepAt) / 1000)} s in ${step}, starting again`);
     round++;
     busy = false;
@@ -614,8 +727,8 @@ if (import.meta.main) run(async () => {
       if (round !== mine) return refuse("watchdog replaced this round");
       return rpc(method, params);
     };
-    while (round === mine && (fileOpen || tabClose || wish || rename || picks.size || stale || due || (cached && promptChanges.size))) {
-      step = fileOpen ? "open" : tabClose ? "close" : rename ? "rename" : wish ? "pick" : picks.size ? "pair" : "sweep";
+    while (round === mine && (fileOpen || tabClose || wish || rename || move || picks.size || stale || due || (cached && promptChanges.size))) {
+      step = fileOpen ? "open" : tabClose ? "close" : rename ? "rename" : move ? "move" : wish ? "pick" : picks.size ? "pair" : "sweep";
       const started = stepAt = Date.now();
       if (fileOpen) {
         const { terminal, file } = fileOpen;
@@ -623,7 +736,8 @@ if (import.meta.main) run(async () => {
         try {
           const pair = pairFor(await read(), terminal);
           if (pair && round === mine && realpathSync(file) === file && statSync(file).isFile()) {
-            await cmux(["open", file, "--workspace", pair.term.workspace, "--pane", pair.page.pane, "--focus", "true"]);
+            // Next to the Claude or Codex tab, so the chat page stays in view.
+            await cmux(["open", file, "--workspace", pair.term.workspace, "--pane", pair.term.pane, "--focus", "true"]);
             log("opened " + file + " next to chat " + terminal);
           }
         } catch (err: any) { log(err?.message ?? String(err)); }
@@ -672,6 +786,19 @@ if (import.meta.main) run(async () => {
         } catch (err: any) { log(err?.message ?? String(err)); }
         continue;
       }
+      if (move) {
+        const { workspace, target, place } = move;
+        move = undefined;
+        try {
+          const projects = await list(await read(), started);
+          if (projects.some(p => p.chats.some(c => c.workspace === workspace) && p.chats.some(c => c.workspace === target))) {
+            await mutate("workspace.reorder", { workspace_id: workspace, [place === "before" ? "before_workspace_id" : "after_workspace_id"]: target });
+            log(`moved chat workspace ${workspace} ${place} ${target}`);
+            stale = true;
+          }
+        } catch (err: any) { log(err?.message ?? String(err)); }
+        continue;
+      }
       if (promptChanges.size && cached) {
         const changed = new Set(promptChanges);
         promptChanges.clear();
@@ -689,8 +816,10 @@ if (import.meta.main) run(async () => {
       try {
         if (strip) {
           // Each pick from the strip leaves one line, so a click that does nothing can be traced.
-          const t0 = Date.now(), waited = t0 - strip.at, how = await open(strip, mutate);
-          if (how !== "focus" || Date.now() - t0 > 500) log(`pick ${strip.from.slice(0, 8)} -> ${strip.to.slice(0, 8)}: ${how}, waited ${waited} ms, took ${Date.now() - t0} ms`);
+          const t0 = Date.now(), waited = t0 - strip.at, result = await open(strip, mutate);
+          const how = typeof result === "string" ? result : result.how;
+          const shown = typeof result === "string" ? "" : `, shown ${result.shown} ms`;
+          if (how !== "focus" || Date.now() - t0 > 500) log(`pick ${strip.from.slice(0, 8)} -> ${strip.to.slice(0, 8)}: ${how}, noticed ${(strip.seen ?? t0) - strip.at} ms, waited ${waited} ms, took ${Date.now() - t0} ms${shown}`);
         }
         else if (pick) await pair(...pick, mutate);
         else {

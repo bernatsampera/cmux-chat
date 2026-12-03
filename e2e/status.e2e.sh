@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # E2E of bin/status-line and cmux/claude-settings.json. Ways it can fail, written first:
-# T1 more than one line, or an empty line. T2 the status command of the user fails, hangs, or is missing: an error text in the status.
+# T1 a line of the user's status is lost, or an empty line is kept. T2 the status command of the user fails, hangs, or is missing: an error text in the status.
 # T3 the stdin of Claude does not reach the command. T4 it starts itself again (a loop). T5 the colors leak into the next line.
+# T8 the Context line of claude-hud (the third line) is dropped.
 # T6 the settings file does not set fullscreen mode, or names a program that is not there. T7 one line of input only.
 HERE="$(cd "$(dirname "$0")/.." && pwd)"; OUT="${1:-${TMPDIR:-/tmp}}/status-$(date +%s)"; mkdir -p "$OUT/c"
 pass=0; fail=0; res=""; ok() { if [ "$3" = "$4" ]; then pass=$((pass+1)); s=PASS; else fail=$((fail+1)); s=FAIL; printf '   want %q\n   got  %q\n' "$4" "$3"; fi; echo "$s $1 $2"; res="$res{\"id\":\"$1\",\"name\":\"$2\",\"result\":\"$s\"},"; }
 run() { jq -n --arg c "$1" '{statusLine:{command:$c}}' > "$OUT/c/settings.json"; echo '{"model":"M"}' | CLAUDE_CONFIG_DIR="$OUT/c" "$HERE/bin/status-line" 2>&1; }
 R=$'\e[0m'
-ok T1 "three lines become one, the third is dropped" "$(run 'printf "a\nb\nc\n"')" "a │ b$R"
-ok T1 "empty lines are dropped" "$(run 'printf "\na\n\nb\n"')" "a │ b$R"
+ok T1 "all three lines are kept" "$(run 'printf "a\nb\nc\n"')" $'a\nb\nc'"$R"
+ok T1 "empty lines are dropped" "$(run 'printf "\na\n\nb\n"')" $'a\nb'"$R"
+ok T8 "the Context line is kept" "$(run 'printf "a\nsession\n\033[2mContext\033[0m 7%%\nc\n"')" $'a\nsession\n\e[2mContext\e[0m 7%\nc'"$R"
 ok T7 "one line" "$(run 'echo a')" "a$R"
 ok T2 "a command that fails: nothing" "$(run 'echo oops >&2; exit 3')" ""
 ok T2 "no command: nothing" "$(run '')" ""

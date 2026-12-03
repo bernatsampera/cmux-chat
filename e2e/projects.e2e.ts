@@ -83,7 +83,7 @@ const W = () => [anchors[0], chat("p1", "p"), chat("p2", "p", "working"), plain(
 const opened = (id: string, ws = W()) => ws.map((w) => ({ ...w, selected: w.id === id }));
 const want = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
 const folder = (s: ReturnType<typeof mount>) => s.deep(s.root(), (n) => Object.values(n.props).some((v) => String(v).startsWith("Projects only: hide")))[0];
-const ORANGE = "#FF8A00", PINK = "#FF79C6", GREEN = "#30D158";
+const ORANGE = "#FF8A00", PINK = "#FF79C6", CYAN = "#8be9fd", GREEN = "#30D158";
 
 const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 16) + "Z";
 { const stamp = "last active 2026-01-01T00:00Z";
@@ -97,17 +97,17 @@ const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 1
     s.tap(folder(s).id);
     return visible;
   };
-  ok("J13", "an idle agent with background work has an orange project badge", s.marks("q") === ORANGE + " 1", s.marks("q"));
-  ok("J13", "the chat shows its orange dot", chatDot(ORANGE));
+  ok("J13", "an idle agent with background work has a cyan project badge", s.marks("q") === CYAN + " 1", s.marks("q"));
+  ok("J13", "the chat shows its cyan dot", chatDot(CYAN) && !chatDot(GREEN));
   ok("J13", "saving the age keeps the marker and notes", s.raw.some(a => a.params?.workspace_id === "q1" &&
     a.params.description === marker + " | notes | last active " + new Date(T * 1000).toISOString().slice(0, 16) + "Z"));
   const expired = mount(marked(text.replace(marker, "orca: background 2020-01-01T00:00Z")), G);
-  ok("J13", "an expired marker cannot turn an idle project orange", !expired.marks("q").includes(ORANGE));
+  ok("J13", "an expired marker cannot turn an idle project cyan", !expired.marks("q").includes(CYAN));
   const stopped = mount(marked(text), G);
   stopped.tick(T + 301); stopped.tick(T + 310);
-  ok("J13", "the clock expires a stopped helper marker", !stopped.marks("q").includes(ORANGE));
+  ok("J13", "the clock expires a stopped helper marker", !stopped.marks("q").includes(CYAN));
   s.set(marked(text, "working"), G);
-  ok("J13", "a stale agent record cannot hide background work", s.marks("q") === ORANGE + " 1", s.marks("q"));
+  ok("J13", "a stale agent record cannot hide background work", s.marks("q") === CYAN + " 1", s.marks("q"));
   s.set(marked("notes mention orca: background | " + stamp), G, T + 5);
   s.tick(T + 13);
   ok("J13", "removing the exact marker turns the project badge green", s.marks("q") === GREEN + " 1", s.marks("q"));
@@ -126,6 +126,9 @@ const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 1
   s.set(marked(mark("done"), "working"), G, T + 26);
   s.tick(T + 34);
   ok("J14", "done after working finishes despite a working record", chatDot(GREEN) && s.marks("q") === GREEN + " 1");
+  s.set(marked(text), G, T + 35);
+  s.tick(T + 44);
+  ok("J14", "background clears a previous finish on the row and group", chatDot(CYAN) && !chatDot(GREEN) && s.marks("q") === CYAN + " 1");
   const idle = mount(marked(mark("done"), "working"), G);
   idle.tick(T + 10);
   ok("J14", "done at startup has no green badge", idle.marks("q") === "1");
@@ -143,8 +146,8 @@ const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 1
   check("the chat stays orange when the agent goes idle", ORANGE);
   s.set(state("idle", marker), G, T + 3);
   s.tick(T + 8);
-  check("the marker arriving three seconds later cancels the first finish", ORANGE);
-  s.set(state("idle"), G, T + 10);
+  check("the marker arriving three seconds later cancels the first finish", CYAN);
+  s.set(state("idle", marker.replace("background", "done")), G, T + 10);
   s.tick(T + 17.999);
   check("the chat stays orange for the full wait after the marker goes", ORANGE);
   s.tick(T + 18);
@@ -164,6 +167,13 @@ const marker = "orca: background " + new Date(T * 1000).toISOString().slice(0, 1
   check("a new prompt keeps the badge orange past the canceled deadline", ORANGE);
   s.set(state("idle"), G, T + 40);
   check("the new turn gets its own wait when it ends", ORANGE); }
+
+{ const mixed = (finished: string) => opened("shell", [...W(), chat("p3", "p", "needs_input"),
+    chat("p4", "p", "idle", { description: marker }), chat("p5", "p", finished)]);
+  const s = mount(mixed("working"), G);
+  s.set(mixed("idle"), G, T + 1);
+  s.tick(T + 9);
+  ok("J14", "group badges show waiting, working, background, then finished", s.marks("p") === [PINK, ORANGE, CYAN, GREEN].map(color => color + " 1").join(" "), s.marks("p")); }
 
 { const s = mount(opened("p1"), G);
   ok("J01", "a group lists no chat, also not one that works or is open", want(s.rows(), ["p", "p-files", "alone", "sub", "q", "empty", "loose", "shell"]), s.rows());

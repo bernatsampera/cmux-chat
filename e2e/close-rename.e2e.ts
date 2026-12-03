@@ -9,10 +9,18 @@
 // H07 A replacement page in another window, a missing workspace, or a changed workspace is overlooked.
 // H07 A terminal never seen with its page, or a helper with close-with-page disabled, triggers a close.
 // H04 Rename targets an unlisted workspace, loses user ownership, or changes quotes, shell text or newlines.
+// H20 Move accepts chats from different projects, a non-chat workspace, the same workspace twice, or a bad place.
+// H20 Move uses the wrong reorder parameter, runs after membership changes, does not refresh the list, or is not logged.
+// H21 A signal is missed, a stale PID signals a reused process, a request is handled twice, or polling does not handle it.
+// H21 A socket disappears, never answers, or receives a request different from the CLI protocol.
+// H21 A pick selects the wrong project, mishandles a new chat, shows the wrong tab, or delays the visible workspace.
+// H21 An already selected source or target moves again, a needed target move is skipped, or selection is not the first mutation.
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pidStart } from "../lib/common";
+import { nudgeHelper, pidStart } from "../lib/common";
+import { socketRpc } from "../lib/tabs";
 
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 const write = (file: string, data: unknown) => writeFileSync(file, JSON.stringify(data));
@@ -91,6 +99,15 @@ async function fake(dir: string) {
       for (const w of windows) w.workspaces = w.workspaces.filter((s: any) => s.id !== params.workspace_id);
       break;
     case "workspace.rename": spaces.find((w: any) => w.id === params.workspace_id).title = params.title; break;
+    case "workspace.reorder": {
+      const window = windows.find((w: any) => w.workspaces.some((s: any) => s.id === params.workspace_id));
+      const from = window.workspaces.findIndex((w: any) => w.id === params.workspace_id);
+      const [workspace] = window.workspaces.splice(from, 1);
+      const target = params.before_workspace_id ?? params.after_workspace_id;
+      const at = window.workspaces.findIndex((w: any) => w.id === target);
+      window.workspaces.splice(at + (params.after_workspace_id ? 1 : 0), 0, workspace);
+      break;
+    }
     case "workspace.action":
       if (params.action !== "set_description") throw Error(params.action);
       spaces.find((w: any) => w.id === params.workspace_id).description = params.description;
@@ -103,7 +120,7 @@ async function fake(dir: string) {
 
 async function test() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "close-rename-"))), uuid = () => crypto.randomUUID();
-  const cli = join(dir, "cmux"), treeFile = join(dir, "tree"), log = join(dir, "helper.log");
+  const cli = join(dir, "cmux"), treeFile = join(dir, "tree"), log = join(dir, "helper.log"), socketPath = join(dir, "cmux.sock"), tabsPid = join(dir, "tabs.pid");
   writeFileSync(cli, "#!" + process.execPath + "\nimport " + JSON.stringify(import.meta.path), { mode: 0o700 });
   const term = () => ({ type: "terminal", id: uuid() });
   const page = (id = uuid()) => ({ type: "browser", id: uuid(), url: "http://127.0.0.1:47739/" + "a".repeat(64) + "/follow?cmux=" + id });
@@ -138,12 +155,38 @@ async function test() {
     for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(30)) if (predicate()) return true;
     return false;
   };
-  const startHelper = (enabled: string) => Bun.spawn([process.execPath, join(import.meta.dir, "../lib/tabs.ts")], {
-    env: { HOME: dir, PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: join(dir, "claude"), CODEX_HOME: join(dir, "codex"), ORCA_CHAT_STATE_DIR: dir, CMUX_BUNDLED_CLI_PATH: cli, FAKE_CMUX_DIR: dir, CMUX_SOCKET_PATH: join(dir, "unused.sock"), ORCA_CHAT_CLOSE_WITH_PAGE: enabled },
+  const socketFrames: string[] = [];
+  const socketServer = createServer(socket => {
+    let buffer = "";
+    socket.on("data", async data => {
+      buffer += data.toString();
+      for (let newline; (newline = buffer.indexOf("\n")) >= 0;) {
+        const framed = buffer.slice(0, newline), prefix = "_cmux_capability_v1 fake-capability ";
+        buffer = buffer.slice(newline + 1);
+        socketFrames.push(framed);
+        const line = framed.startsWith(prefix) ? framed.slice(prefix.length) : framed;
+        if (line === "auth fake-password") { socket.write("OK\n"); continue; }
+        const request = JSON.parse(line);
+        const child = Bun.spawn([cli, "rpc", request.method, "-"], {
+          env: { ...process.env, FAKE_CMUX_DIR: dir }, stdin: Buffer.from(JSON.stringify(request.params)), stdout: "pipe", stderr: "pipe",
+        });
+        const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+        socket.write(JSON.stringify(code === 0
+          ? { id: request.id, ok: true, result: JSON.parse(out || "{}") }
+          : { id: request.id, ok: false, error: { message: err.trim().split("\n")[0] || "cmux does not answer" } }) + "\n");
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => socketServer.once("error", reject).listen(socketPath, resolve));
+  const startHelper = (enabled: string, direct = false, watchdog = "15000") => Bun.spawn([process.execPath, join(import.meta.dir, "../lib/tabs.ts")], {
+    env: { HOME: dir, PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: join(dir, "claude"), CODEX_HOME: join(dir, "codex"), ORCA_CHAT_STATE_DIR: dir, CMUX_BUNDLED_CLI_PATH: cli, FAKE_CMUX_DIR: dir,
+      CMUX_SOCKET_PATH: socketPath, CMUX_SOCKET_PASSWORD: "fake-password", CMUX_SOCKET_CAPABILITY: "fake-capability", ORCA_CHAT_RPC: direct ? "socket" : "cli",
+      ORCA_CHAT_WATCHDOG_MS: watchdog, ORCA_CHAT_CLOSE_WITH_PAGE: enabled },
     stdout: "ignore", stderr: Bun.file(log),
   });
   let helper = startHelper("1");
   let worker: ReturnType<typeof Bun.spawn> | undefined;
+  let unrelated: ReturnType<typeof Bun.spawn> | undefined;
   const closed = (id: string) => calls().some(c => c.method === "workspace.close" && c.params.workspace_id === id);
   try {
     await wait(() => existsSync(join(dir, "chats.json")));
@@ -164,7 +207,10 @@ async function test() {
     const file = join(dir, "project file.md"), vanished = join(dir, "gone.md");
     writeFileSync(vanished, "");
     renameSync(vanished, file);
-    const requestOpen = (terminal: string, file: string) => write(join(dir, "open.json"), { terminal, file, at: Date.now() });
+    const requestOpen = (terminal: string, file: string) => {
+      write(join(dir, "open.json"), { terminal, file, at: Date.now() });
+      nudgeHelper(tabsPid);
+    };
     const opens = () => calls().filter(c => c.method === "open");
     requestOpen(server.id, file);
     await Bun.sleep(350);
@@ -172,9 +218,12 @@ async function test() {
     await Bun.sleep(350);
     requestOpen(destination.terminal.id, file);
     const opened = await wait(() => readFileSync(log, "utf8").includes("opened " + file + " next to chat " + destination.terminal.id));
-    const args = [file, "--workspace", destination.workspace.id, "--pane", destination.workspace.panes[1].id, "--focus", "true"];
-    check("H08 only the existing file and paired chat open, in the chat pane", opened && opens().length === 1 && JSON.stringify(opens()[0].args) === JSON.stringify(args));
-    const request = (workspace: string, title: string) => write(join(dir, "rename.json"), { workspace, title, at: Date.now() });
+    const args = [file, "--workspace", destination.workspace.id, "--pane", destination.workspace.panes[0].id, "--focus", "true"];
+    check("H08 only the existing file and paired chat open, in the agent terminal pane", opened && opens().length === 1 && JSON.stringify(opens()[0].args) === JSON.stringify(args));
+    const request = (workspace: string, title: string) => {
+      write(join(dir, "rename.json"), { workspace, title, at: Date.now() });
+      nudgeHelper(tabsPid);
+    };
     request(mixed.id, "unlisted");
     await Bun.sleep(350);
     const title = "Quotes '\" $(echo hi)\nsecond line";
@@ -182,7 +231,32 @@ async function test() {
     check("H04 the next chat list confirms the exact title", await wait(() => read(join(dir, "chats.json")).projects[0].chats.some((c: any) => c.workspace === live.id && c.title === title)));
     const renames = calls().filter(c => c.method === "workspace.rename");
     check("H04 only a listed workspace gets a user rename", renames.length === 1 && renames[0].params.workspace_id === live.id && renames[0].params.title === title && renames[0].params.title_source === undefined);
-    const closeTab = (workspace: string, terminal: string) => write(join(dir, "close.json"), { workspace, terminal, at: Date.now() });
+    const move = (workspace: string, target: string, place: string, at = Date.now()) => {
+      write(join(dir, "move.json"), { workspace, target, place, at });
+      nudgeHelper(tabsPid);
+    };
+    const movesBefore = calls().filter(c => c.method === "workspace.reorder").length;
+    move(live.id, live.id, "before", Date.now() + 1);
+    await Bun.sleep(150);
+    move(live.id, destination.workspace.id, "sideways", Date.now() + 2);
+    await Bun.sleep(150);
+    move(ungrouped.workspace.id, live.id, "after", Date.now() + 3);
+    await Bun.sleep(350);
+    check("H20 self, bad-place and non-project move requests call nothing", calls().filter(c => c.method === "workspace.reorder").length === movesBefore);
+    move(live.id, destination.workspace.id, "after", Date.now() + 4);
+    const didMove = await wait(() => calls().some(c => c.method === "workspace.reorder" && c.params.workspace_id === live.id));
+    const reorder = calls().filter(c => c.method === "workspace.reorder").at(-1);
+    const moveLog = `moved chat workspace ${live.id} after ${destination.workspace.id}`;
+    check("H20 a valid move sends the exact reorder ids and side, logs it, and refreshes the strip", Boolean(didMove) &&
+      reorder?.params.workspace_id === live.id && reorder.params.after_workspace_id === destination.workspace.id && reorder.params.before_workspace_id === undefined &&
+      readFileSync(log, "utf8").includes(moveLog) && await wait(() => {
+        const chats = read(join(dir, "chats.json")).projects[0].chats.map((c: any) => c.workspace);
+        return chats.indexOf(live.id) === chats.indexOf(destination.workspace.id) + 1;
+      }));
+    const closeTab = (workspace: string, terminal: string) => {
+      write(join(dir, "close.json"), { workspace, terminal, at: Date.now() });
+      nudgeHelper(tabsPid);
+    };
     for (const [workspace, terminal] of [[live.id, destination.terminal.id], [ungrouped.workspace.id, ungrouped.terminal.id]]) {
       const since = calls().length;
       closeTab(workspace, terminal);
@@ -241,34 +315,105 @@ async function test() {
     check("H07 an unseen terminal is skipped", !closed(unseen.workspace.id));
     helper.kill(); await helper.exited;
     write(join(dir, "event"), { boot_id: "test" });
+    const prepared = read(treeFile), firstWindow = prepared[0];
+    const sourceSpace = firstWindow.workspaces.find((w: any) => w.id === live.id);
+    const sourceTerminal = sourceSpace.panes.flatMap((p: any) => p.surfaces).find((s: any) => s.id === local.id);
+    sourceTerminal.selected_in_pane = true;
+    const targetSpace = firstWindow.workspaces.find((w: any) => w.id === disabled.workspace.id);
+    const targetSurfaces = targetSpace.panes.flatMap((p: any) => p.surfaces);
+    const targetTerminal = targetSurfaces.find((s: any) => s.id === disabled.terminal.id);
+    const targetPage = targetSurfaces.find((s: any) => s.id === disabled.browser.id);
+    targetTerminal.selected_in_pane = targetPage.selected_in_pane = true;
+    targetSpace.panes = [{ id: targetSpace.panes[0].id, surfaces: [targetTerminal] }, { id: uuid(), surfaces: [targetPage] }];
+    write(treeFile, prepared);
     const restart = calls().length;
-    helper = startHelper("0");
+    helper = startHelper("0", true);
     if (!await wait(() => read(join(dir, "chats.json")).pid === helper.pid)) throw Error("disabled helper did not start");
     if (!await wait(() => calls().slice(restart).filter(c => c.method === "workspace.list").length >= 2)) throw Error("missing workspace list");
-    const pick = (from: string, to: string) => write(join(dir, "pick.json"), { from, to, at: Date.now() });
+    await Bun.sleep(500);
+    const pick = (from: string, to: string, signal = true) => {
+      const at = Date.now();
+      write(join(dir, "pick.json"), { from, to, at });
+      if (signal) nudgeHelper(tabsPid);
+      return at;
+    };
+    const helperPid = read(tabsPid);
+    unrelated = Bun.spawn(["/bin/sleep", "30"]);
+    write(tabsPid, { pid: unrelated.pid, pidStart: "definitely not this process start" });
+    nudgeHelper(tabsPid);
+    await Bun.sleep(100);
+    let unrelatedAlive = true;
+    try { process.kill(unrelated.pid, 0); } catch { unrelatedAlive = false; }
+    check("H21 a stale tabs.pid does not signal a live unrelated process", unrelatedAlive);
+    write(tabsPid, helperPid);
+    unrelated.kill(); await unrelated.exited; unrelated = undefined;
     const from = live.panes[0].surfaces[1] as typeof local;
     const selected = join(dir, "selected");
     const click = calls().length;
     pick(from.id, disabled.terminal.id);
-    await wait(() => existsSync(selected));
-    const path = calls().slice(click);
-    check("a fresh list switches directly from source to target", path.map(c => c.method).join() === "surface.move,surface.move,workspace.select" &&
-      path[0].params.surface_id === from.id && path[1].params.surface_id === disabled.terminal.id && read(selected) === disabled.workspace.id);
+    await wait(() => existsSync(selected) && read(selected) === disabled.workspace.id);
+    const path = calls().slice(click), mutations = path.filter(c => ["surface.move", "workspace.create", "workspace.select"].includes(c.method));
+    await wait(() => readFileSync(log, "utf8").split("\n").some(line => line.includes(`-> ${disabled.terminal.id.slice(0, 8)}: selected`)));
+    const pickLine = readFileSync(log, "utf8").split("\n").find(line => line.includes(`-> ${disabled.terminal.id.slice(0, 8)}: selected`)) ?? "";
+    const noticed = Number(/noticed (\d+) ms/.exec(pickLine)?.[1]);
+    check("H21 SIGUSR1 handles a pick under 100 ms and workspace.select is the first mutation when both tabs are selected",
+      noticed < 100 && mutations.map(c => c.method).join() === "workspace.select" && read(selected) === disabled.workspace.id);
+    await Bun.sleep(650);
+    check("H21 a signal and fallback tick do not handle one pick twice", calls().slice(click).filter(c => c.method === "workspace.select" && c.params.workspace_id === disabled.workspace.id).length === 1);
+    const requestFrame = socketFrames.find(line => line.includes('"method":"workspace.select"')) ?? "";
+    const socketRequest = JSON.parse(requestFrame.slice("_cmux_capability_v1 fake-capability ".length));
+    check("H21 the socket sends the CLI v2 shape with capability and password authentication",
+      socketFrames.includes("_cmux_capability_v1 fake-capability auth fake-password") && socketRequest.method === "workspace.select" && socketRequest.params.workspace_id === disabled.workspace.id && typeof socketRequest.id === "string");
+    check("H21 the pick log reports notice and request-to-selection time", /pick .*: selected, noticed \d+ ms, waited \d+ ms, took \d+ ms, shown \d+ ms/.test(readFileSync(log, "utf8")));
 
-    // Start between watchdog ticks with a cold cache. Four slow calls are each
-    // within their own deadline, but together outlast the current round.
+    const neededAt = calls().length;
+    pick(from.id, destination.terminal.id);
+    await wait(() => read(selected) === destination.workspace.id);
+    const needed = calls().slice(neededAt).filter(c => ["surface.move", "workspace.select"].includes(c.method));
+    check("H21 an unselected target moves before the workspace is shown, with no source move", needed.map(c => c.method).join() === "surface.move,workspace.select" &&
+      needed[0].params.surface_id === destination.terminal.id);
+    const wrongAt = calls().length;
+    pick(from.id, ungrouped.terminal.id);
+    await Bun.sleep(600);
+    check("H21 a pick into another project does not mutate cmux", !calls().slice(wrongAt).some(c => ["surface.move", "workspace.create", "workspace.select"].includes(c.method)));
+    const newAt = calls().length;
+    pick(from.id, "new");
+    await wait(() => read(selected) === "old-pick");
+    check("H21 a new-chat pick keeps create then select behavior", calls().slice(newAt).filter(c => ["surface.move", "workspace.create", "workspace.select"].includes(c.method)).map(c => c.method).join() === "workspace.create,workspace.select");
+
+    const missingError = await socketRpc("system.ping", {}, join(dir, "missing.sock"), undefined).then(() => "", error => String(error.message));
+    const timeoutPath = join(dir, "timeout.sock"), timeoutServer = createServer(() => {});
+    await new Promise<void>((resolve, reject) => timeoutServer.once("error", reject).listen(timeoutPath, resolve));
+    const timeoutAt = Date.now();
+    const timeout = await socketRpc("system.ping", {}, timeoutPath, undefined).then(() => "", error => String(error.message));
+    const timeoutElapsed = Date.now() - timeoutAt;
+    await new Promise<void>(resolve => timeoutServer.close(() => resolve()));
+    check("H21 direct socket errors preserve missing-path and 5 second timeout refusals", /Socket not found at/.test(missingError) &&
+      /system\.ping timed out after \d+ ms/.test(timeout) && timeoutElapsed >= 4900 && timeoutElapsed < 5500);
+
+    helper.kill(); await helper.exited;
+    const fallbackRestart = calls().length;
+    helper = startHelper("0", true, "8000");
+    if (!await wait(() => calls().slice(fallbackRestart).filter(c => c.method === "workspace.list").length >= 2)) throw Error("fallback helper did not start");
+    const fallbackAt = pick(from.id, disabled.terminal.id, false);
+    await wait(() => read(selected) === disabled.workspace.id, 1000);
+    check("H21 the fallback interval handles a pick with no signal", calls().some(c => c.method === "workspace.select" && c.params.workspace_id === disabled.workspace.id && c.at >= fallbackAt && c.at - fallbackAt <= 700));
+
+    // Start between watchdog ticks with a cold cache. Slow calls stay inside their
+    // own deadline, but together outlast the current round.
     await Bun.sleep(3000);
     for (const m of ["system.tree", "workspace.group.list", "surface.move", "workspace.create"]) writeFileSync(join(dir, "delay-" + m), "");
+    const watchdogAt = calls().length;
     pick(from.id, "new");
     if (!await wait(() => existsSync(join(dir, "delay-system.tree.used")))) throw Error("slow pick did not start");
     pick(from.id, destination.terminal.id);
     const switched = await wait(() => read(selected) === destination.workspace.id, 24000);
     await Bun.sleep(2500);
     check("watchdog lets the second pick finish and prevents a late selection", switched && read(selected) === destination.workspace.id &&
-      !calls().some(c => c.method === "workspace.select" && c.params.workspace_id === "old-pick") && readFileSync(log, "utf8").includes("in pick, starting again"));
+      !calls().slice(watchdogAt).some(c => c.method === "workspace.select" && c.params.workspace_id === "old-pick") && readFileSync(log, "utf8").includes("in pick, starting again"));
 
     writeFileSync(join(dir, "hold-pipe"), "");
-    pick(from.id, from.id);
+    pick(destination.terminal.id, destination.terminal.id);
     if (!await wait(() => existsSync(join(dir, "hold-pipe.used")))) throw Error("pipe holder did not start");
     const held = Date.now();
     pick(ungrouped.terminal.id, ungrouped.terminal.id);
@@ -327,8 +472,8 @@ async function test() {
     if (!await wait(() => readFileSync(log, "utf8").includes("named chat workspace " + capped.workspace.id))) throw Error("session title sweep did not finish");
     const descriptions = (id: string) => calls().filter(c => c.method === "workspace.action" && c.params.workspace_id === id).map(c => c.params.description);
     const firstMarker = descriptions(custom.workspace.id)[0];
-    check("H15 first sweep adds the marker before notes and age with one write", descriptions(custom.workspace.id).length === 1 && /^orca: working \d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(firstMarker?.split(" | ")[0]) && firstMarker.endsWith(" | " + stamp));
-    check("H15 an unknown tracked chat preserves its migrated marker and stamp", descriptions(empty.workspace.id).length === 1 && descriptions(empty.workspace.id)[0] === firstMarker);
+    check("H15 shell publishes a timestamped background marker before notes and age with one write", descriptions(custom.workspace.id).length === 1 && /^orca: background \d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(firstMarker?.split(" | ")[0]) && firstMarker.endsWith(" | " + stamp));
+    check("H15 an unknown tracked chat drops the undated marker and keeps its notes", descriptions(empty.workspace.id).length === 1 && descriptions(empty.workspace.id)[0] === stamp);
     const sessionName = (c: typeof claude, title: string, agent: string) => renamed(c.workspace.id)[0]?.params.title === title &&
       readFileSync(log, "utf8").split("\n").filter(l => l.endsWith(`named chat workspace ${c.workspace.id} from its ${agent} session title`)).length === 1;
     check("H08 Claude uses the last aiTitle in a large transcript", sessionName(claude, "Fix the queue", "claude"));
@@ -342,11 +487,12 @@ async function test() {
     const current = read(treeFile);
     for (const w of current[0].workspaces) if ([fresh.workspace.id, empty.workspace.id].includes(w.id)) w.title = "Named by cmux";
     write(treeFile, current);
-    status("busy");
     const since = calls().length;
     if (!await wait(() => calls().slice(since).filter(c => c.method === "workspace.group.list").length >= 2, 12000)) throw Error("two later sweeps did not finish");
     check("H12 no title retry on later sweeps within five minutes", !renamed(missing.workspace.id).length);
     check("H15 unchanged work causes no repeat write", descriptions(custom.workspace.id).length === 1 && descriptions(empty.workspace.id).length === 1);
+    status("busy");
+    check("H15 resuming a busy turn replaces background with working", await wait(() => descriptions(custom.workspace.id)[1]?.startsWith("orca: working "), 9000));
     const faulty = read(treeFile), pair1 = chat(), pair2 = chat();
     Object.assign(pair1.terminal, { title: "trigger rename" });
     pair1.workspace.panes.push(...pair2.workspace.panes);
@@ -354,8 +500,8 @@ async function test() {
     faulty[0].workspaces.find((w: any) => w.id === custom.workspace.id).description = "orca: working 2020-01-01T00:00Z | " + stamp;
     write(treeFile, faulty);
     check("H17 busy keeps and refreshes the marker even when tab naming fails", await wait(() =>
-      descriptions(custom.workspace.id).length >= 2 && calls().some(c => c.method === "surface.action" && c.params.workspace_id === pair1.workspace.id), 9000)
-      && descriptions(custom.workspace.id)[1].startsWith("orca: working ") && descriptions(custom.workspace.id)[1].endsWith(" | " + stamp));
+      descriptions(custom.workspace.id).length >= 3 && calls().some(c => c.method === "surface.action" && c.params.workspace_id === pair1.workspace.id), 9000)
+      && descriptions(custom.workspace.id)[2].startsWith("orca: working ") && descriptions(custom.workspace.id)[2].endsWith(" | " + stamp));
     const beforeScan = calls().filter(c => c.method === "surface.action").length;
     writeFileSync(join(projectDir, custom.id + ".jsonl"), (JSON.stringify({ text: "x".repeat(8192) }) + "\n").repeat(640));
     status("idle");
@@ -379,10 +525,10 @@ async function test() {
     check("H19 both writers preserve the age and write each transition once", updates.length === count + 2 && updates.slice(0, count).every(text => text.endsWith(" | " + stamp)) &&
       updates.slice(count).every(text => text.endsWith(" | notes | " + newer)));
     const changes = readFileSync(log, "utf8").split("\n").filter(line => line.includes("state ")).map(line => line.slice(line.indexOf("state ")));
-    check("H15 one log line per change", changes.sort().join() === ["working", "working", "done", "waiting", "done"].map(state => "state " + state + " " + custom.workspace.id)
-      .concat(["state off " + outside.workspace.id, "state working " + empty.workspace.id]).sort().join());
+    check("H15 one log line per change", changes.sort().join() === ["background", "working", "done", "waiting", "done"].map(state => "state " + state + " " + custom.workspace.id)
+      .concat(["state off " + outside.workspace.id, "state off " + empty.workspace.id]).sort().join());
   } catch (error) { check(String(error), false); }
-  finally { worker?.kill(); helper.kill(); await helper.exited; }
+  finally { unrelated?.kill(); worker?.kill(); helper.kill(); await helper.exited; await new Promise<void>(resolve => socketServer.close(() => resolve())); }
   const failed = results.filter(r => !r.ok).length;
   write(join(dir, "result.json"), { passed: results.length - failed, failed, results });
   console.log(results.length - failed + " passed, " + failed + " failed");

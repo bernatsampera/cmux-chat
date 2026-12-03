@@ -2,7 +2,7 @@
 
 Read a Claude Code or Codex conversation above its terminal in cmux. Project tabs let you switch chats, and the sidebar patches group chats by project and show their age.
 
-When Claude has background agents or MCP tasks running, the chat shows how many are still working and its tab keeps the working dot.
+When it is your turn and Claude still has a shell command, agent, or MCP task running, the footer says what is running. A steady cyan dot marks the chat in the tabs and sidebar.
 
 ## Install
 

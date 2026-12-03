@@ -21,6 +21,8 @@ export const PICK_FILE = join(STATE_DIR, "pick.json");
 export const CLOSE_FILE = join(STATE_DIR, "close.json");
 export const OPEN_FILE = join(STATE_DIR, "open.json");
 export const RENAME_FILE = join(STATE_DIR, "rename.json");
+export const MOVE_FILE = join(STATE_DIR, "move.json");
+export const TABS_PID_FILE = join(STATE_DIR, "tabs.pid");
 export const validTitle = (title: unknown): title is string => typeof title === "string" && title.length <= 80 && Boolean(title.trim());
 export interface Chat { workspace: string; terminal: string; title: string; agent?: Agent; unread: boolean }
 export interface Project { id: string; folder: string; chats: Chat[] }
@@ -99,6 +101,14 @@ export function ps(pid: number, field: string, flag = "-ww"): string {
   return res.status === 0 ? res.stdout.trim() : "";
 }
 export const pidStart = (pid: number) => ps(pid, "lstart");
+
+export function nudgeHelper(path = TABS_PID_FILE) {
+  try {
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    if (!Number.isSafeInteger(saved?.pid) || saved.pid <= 0 || typeof saved.pidStart !== "string") return;
+    if (pidStart(saved.pid) === saved.pidStart) process.kill(saved.pid, "SIGUSR1");
+  } catch {}
+}
 
 // The one UUID that a pattern finds in an environment text. Two different values: none.
 function only(text: string, pattern: RegExp): string | undefined {
